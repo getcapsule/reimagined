@@ -1,6 +1,26 @@
 use super::*;
 use capsule::lyrics::{Cache, Candidate, Provider, ProviderFuture, ProviderId, Service};
 
+#[test]
+fn online_lookup_uses_explicit_artist_titles_without_erasing_recording_versions() {
+    assert_eq!(
+        online_metadata("Brent Faiyaz - JACKIE BROWN", ""),
+        ("JACKIE BROWN", "Brent Faiyaz")
+    );
+    assert_eq!(
+        online_metadata("bladee - Hotel Breakfast (Official Audio)", "drain gang"),
+        ("Hotel Breakfast", "bladee")
+    );
+    assert_eq!(
+        online_metadata("Hotel Breakfast (Slowed)", "Bladee - Topic"),
+        ("Hotel Breakfast (Slowed)", "Bladee")
+    );
+    assert_eq!(
+        online_metadata("Song - Part I", "Artist"),
+        ("Song - Part I", "Artist")
+    );
+}
+
 struct Fixture {
     id: ProviderId,
     synced: bool,
@@ -286,7 +306,7 @@ fn word_animation_uses_exact_starts_and_rewinds_without_inventing_timing() {
         active_index: Some(0),
         ..Default::default()
     };
-    assert!(!pane.animates_words());
+    assert!(!pane.animates_lines());
     pane.receiver_state = Some(State::Ready {
         result: capsule::lyrics::ResultLyrics {
             provider: ProviderId::new("fixture").unwrap(),
@@ -301,7 +321,7 @@ fn word_animation_uses_exact_starts_and_rewinds_without_inventing_timing() {
         },
         searching_synced: false,
     });
-    assert!(pane.animates_words());
+    assert!(pane.animates_lines());
     pane.open = false;
-    assert!(!pane.animates_words());
+    assert!(!pane.animates_lines());
 }

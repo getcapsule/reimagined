@@ -137,7 +137,9 @@ jobs:
           mkdir -p dist package
           install -m 755 'target/${{ matrix.target }}/release/capsule' package/capsule
           install -m 644 LICENSE package/LICENSE
-          tar -czf 'dist/capsule-${{ matrix.artifact }}.tar.gz' -C package capsule LICENSE
+          install -m 644 assets/logo.png package/capsule.png
+          install -m 644 packaging/linux/capsule.desktop package/capsule.desktop
+          tar -czf 'dist/capsule-${{ matrix.artifact }}.tar.gz' -C package capsule LICENSE capsule.png capsule.desktop
 
       - name: Upload build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

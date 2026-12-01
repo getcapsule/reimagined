@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Capsule
+Comment=Play your music
+Exec=capsule
+Icon=capsule
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=capsule

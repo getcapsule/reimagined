@@ -901,7 +901,8 @@ impl App {
             },
         ]);
         let period = match self.transport {
-            Transport::Playing(_) if self.lyrics.animates_words() => 16,
+            _ if self.lyrics.is_scrolling() => 16,
+            Transport::Playing(_) if self.lyrics.animates_lines() => 16,
             Transport::Opening { .. } | Transport::Playing(_) => 100,
             Transport::Paused(_) => 500,
             _ if self.lyrics.visible() => 250,

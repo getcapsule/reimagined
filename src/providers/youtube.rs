@@ -107,8 +107,9 @@ impl Entry {
             title: self.title?,
             artist: self
                 .artist
-                .or(self.uploader)
-                .or(self.channel)
+                .filter(|artist| !artist.trim().is_empty())
+                .or_else(|| self.uploader.filter(|artist| !artist.trim().is_empty()))
+                .or_else(|| self.channel.filter(|artist| !artist.trim().is_empty()))
                 .unwrap_or_default(),
             thumbnail: self
                 .thumbnail

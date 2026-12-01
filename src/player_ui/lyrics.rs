@@ -9,6 +9,7 @@ use iced::{
 use std::{sync::Arc, time::Duration};
 
 mod engine;
+mod motion;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Choice {
@@ -53,6 +54,7 @@ pub(super) struct Pane {
     position_ms: u64,
     follow: bool,
     refresh: bool,
+    scrolling: motion::Follow,
 }
 
 impl Default for Pane {
@@ -77,6 +79,7 @@ impl Default for Pane {
             position_ms: 0,
             follow: true,
             refresh: false,
+            scrolling: motion::Follow::default(),
         }
     }
 }
@@ -85,10 +88,12 @@ impl Pane {
     pub(super) fn visible(&self) -> bool {
         self.open
     }
-    pub(super) fn animates_words(&self) -> bool {
+    pub(super) fn animates_lines(&self) -> bool {
         self.open
-            && matches!(&self.receiver_state, Some(State::Ready { result, .. })
-            if matches!(&result.document.lyrics, Lyrics::Synced(lyrics) if lyrics.has_words()))
+            && matches!(&self.receiver_state, Some(State::Ready {result, ..}) if matches!(result.document.lyrics, Lyrics::Synced(_)))
+    }
+    pub(super) fn is_scrolling(&self) -> bool {
+        self.open && self.follow && self.scrolling.moving()
     }
     pub(super) fn show(&mut self) -> Task<Msg> {
         self.open = true;
@@ -209,7 +214,9 @@ impl Pane {
             track,
             mode: self.choice.mode.clone(),
         };
-        if self.requested.as_ref() != Some(&query) || self.refresh {
+        let reset_scroll = self.requested.as_ref() != Some(&query) || self.refresh;
+        if reset_scroll {
+            self.scrolling = motion::Follow::default();
             self.revision += 1;
             self.receiver_state = query.track.as_ref().map(|_| State::Loading);
             self.active_index = None;
@@ -256,15 +263,26 @@ impl Pane {
                 && let Some(State::Ready { result, .. }) = &self.receiver_state
                 && let Lyrics::Synced(lyrics) = &result.document.lyrics
             {
-                return iced::widget::operation::snap_to(
-                    "lyrics-lines",
-                    scrollable::RelativeOffset {
-                        x: 0.,
-                        y: index.saturating_sub(2) as f32
-                            / lyrics.lines().len().saturating_sub(1).max(1) as f32,
-                    },
+                self.scrolling.retarget(
+                    index.saturating_sub(2) as f32
+                        / lyrics.lines().len().saturating_sub(1).max(1) as f32,
+                    std::time::Instant::now(),
                 );
             }
+        }
+        if self.follow
+            && let Some(y) = self.scrolling.sample(std::time::Instant::now())
+        {
+            return iced::widget::operation::snap_to(
+                "lyrics-lines",
+                scrollable::RelativeOffset { x: 0., y },
+            );
+        }
+        if reset_scroll {
+            return iced::widget::operation::snap_to(
+                "lyrics-lines",
+                scrollable::RelativeOffset { x: 0., y: 0. },
+            );
         }
         Task::none()
     }
@@ -345,113 +363,119 @@ impl Pane {
                 .color(quiet)
                 .into()
         };
-        let (body, credit): (Element<'_, super::Message>, Option<String>) =
-            match &self.receiver_state {
-                Some(State::Ready {
-                    result,
-                    searching_synced,
-                }) => {
-                    let name = self
+        let (body, credit): (Element<'_, super::Message>, Option<String>) = match &self
+            .receiver_state
+        {
+            Some(State::Ready {
+                result,
+                searching_synced,
+            }) => {
+                let name = self
                     .choices
                     .iter()
                     .find(
                         |choice| matches!(&choice.mode, Mode::Source(id) if id == &result.provider),
                     )
                     .map_or(result.provider.as_str(), |choice| choice.name.as_str());
-                    let mut credit = format!("Lyrics from {name}");
-                    if result.freshness == capsule::lyrics::Freshness::Stale {
-                        credit.push_str(" (cached, offline)");
-                    }
-                    if *searching_synced {
-                        credit.push_str(" / Looking for word timing");
-                    }
-                    let body = match &result.document.lyrics {
-                        Lyrics::Plain(plain) => text(plain)
-                            .size(size)
-                            .font(material::HEADING)
-                            .line_height(1.55)
-                            .width(Length::Fill)
-                            .color(material::TEXT)
-                            .into(),
-                        Lyrics::Synced(lyrics) => {
-                            let active_time = self
-                                .active_index
-                                .and_then(|index| lyrics.lines().get(index))
-                                .map(|line| line.at_ms);
-                            lyrics
-                                .lines()
-                                .iter()
-                                .fold(column![].spacing(22).width(Length::Fill), |lines, line| {
-                                    let active = active_time == Some(line.at_ms);
-                                    if !line.words.is_empty() {
-                                        let position = lyrics
-                                            .adjusted_position(self.position_ms, self.offset_ms);
-                                        let words =
-                                            line.words
-                                                .iter()
-                                                .map(|word| {
-                                                    let amount = if active {
-                                                        word_highlight(position, word.at_ms)
-                                                    } else {
-                                                        0.
-                                                    };
-                                                    span::<(), iced::Font>(word.text.as_str())
-                                                        .color(iced::Color {
-                                                            a: quiet.a + (1. - quiet.a) * amount,
-                                                            ..material::TEXT
-                                                        })
-                                                })
-                                                .collect::<Vec<_>>();
-                                        return lines.push(
-                                            rich_text(words)
-                                                .size(size)
-                                                .font(material::HEADING)
-                                                .line_height(1.25)
-                                                .width(Length::Fill),
-                                        );
-                                    }
-                                    lines.push(
-                                        text(if line.text.is_empty() {
-                                            " "
-                                        } else {
-                                            &line.text
-                                        })
-                                        .size(size)
-                                        .font(material::HEADING)
-                                        .line_height(1.25)
-                                        .width(Length::Fill)
-                                        .color(if active { material::TEXT } else { quiet }),
+                let mut credit = format!("Lyrics from {name}");
+                if result.freshness == capsule::lyrics::Freshness::Stale {
+                    credit.push_str(" (cached, offline)");
+                }
+                if *searching_synced {
+                    credit.push_str(" / Looking for word timing");
+                }
+                let body = match &result.document.lyrics {
+                    Lyrics::Plain(plain) => text(plain)
+                        .size(size)
+                        .font(material::HEADING)
+                        .line_height(1.55)
+                        .width(Length::Fill)
+                        .color(material::TEXT)
+                        .into(),
+                    Lyrics::Synced(lyrics) => {
+                        let position = lyrics.adjusted_position(self.position_ms, self.offset_ms);
+                        lyrics
+                            .lines()
+                            .iter()
+                            .fold(column![].spacing(22).width(Length::Fill), |lines, line| {
+                                let next = lyrics
+                                    .lines()
+                                    .get(
+                                        lyrics
+                                            .lines()
+                                            .partition_point(|next| next.at_ms <= line.at_ms),
                                     )
-                                })
-                                .into()
-                        }
-                        Lyrics::Instrumental => message("Instrumental track"),
-                    };
-                    (body, Some(credit))
-                }
-                Some(State::Loading) => (message("Finding lyrics..."), None),
-                Some(State::Instrumental(_)) => (message("Instrumental track"), None),
-                Some(State::MissingMetadata) => {
-                    (message("Add a title and artist to find lyrics."), None)
-                }
-                Some(State::SourceUnavailable(_)) => (
-                    message("This source is unavailable. Choose another above."),
-                    None,
-                ),
-                Some(State::NotFound) => (message("No lyrics found for this recording."), None),
-                Some(State::Failed(_)) => (
-                    message("Could not load lyrics. Refresh or choose another source."),
-                    None,
-                ),
-                None => (
-                    message(if self.opening {
-                        "Starting lyrics..."
-                    } else {
-                        "Play a song to see its lyrics."
-                    }),
-                    None,
-                ),
-            };
+                                    .map(|line| line.at_ms);
+                                let line_amount = motion::line(position, line.at_ms, next);
+                                if !line.words.is_empty() {
+                                    let words = line
+                                        .words
+                                        .iter()
+                                        .map(|word| {
+                                            let amount =
+                                                line_amount * word_highlight(position, word.at_ms);
+                                            span::<(), iced::Font>(word.text.as_str()).color(
+                                                iced::Color {
+                                                    a: quiet.a + (1. - quiet.a) * amount,
+                                                    ..material::TEXT
+                                                },
+                                            )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    return lines.push(
+                                        rich_text(words)
+                                            .size(size)
+                                            .font(material::HEADING)
+                                            .line_height(1.25)
+                                            .width(Length::Fill),
+                                    );
+                                }
+                                lines.push(
+                                    text(if line.text.is_empty() {
+                                        " "
+                                    } else {
+                                        &line.text
+                                    })
+                                    .size(size)
+                                    .font(material::HEADING)
+                                    .line_height(1.25)
+                                    .width(Length::Fill)
+                                    .color(iced::Color {
+                                        a: quiet.a + (1. - quiet.a) * line_amount,
+                                        ..material::TEXT
+                                    }),
+                                )
+                            })
+                            .into()
+                    }
+                    Lyrics::Instrumental => message("Instrumental track"),
+                };
+                (body, Some(credit))
+            }
+            Some(State::Loading) => (message("Finding lyrics..."), None),
+            Some(State::Instrumental(_)) => (message("Instrumental track"), None),
+            Some(State::MissingMetadata) => (
+                message("This version is missing song title or artist information."),
+                None,
+            ),
+            Some(State::SourceUnavailable(_)) => (
+                message("This source is unavailable. Choose another above."),
+                None,
+            ),
+            Some(State::NotFound) => (message("No lyrics found for this recording."), None),
+            Some(State::Failed(_)) => (
+                message("Could not load lyrics. Refresh or choose another source."),
+                None,
+            ),
+            None => (
+                message(if self.opening {
+                    "Starting lyrics..."
+                } else {
+                    "Play a song to see its lyrics."
+                }),
+                None,
+            ),
+        };
         let mut lines = column![body].spacing(36).width(Length::Fill);
         if let Some(credit) = credit {
             lines = lines.push(text(credit).size(12).color(material::SECONDARY));
@@ -493,7 +517,46 @@ pub(super) fn milliseconds(duration: Duration) -> u64 {
 }
 
 fn word_highlight(position_ms: i128, word_ms: u64) -> f32 {
-    let progress = ((position_ms - i128::from(word_ms)) as f32 / 120.).clamp(0., 1.);
+    word_highlight_with_duration(position_ms, word_ms, 120.)
+}
+
+fn online_metadata<'a>(title: &'a str, artist: &'a str) -> (&'a str, &'a str) {
+    let original = title.trim();
+    let mut title = original;
+    for suffix in [
+        "(official audio)",
+        "(official video)",
+        "(official music video)",
+        "[official audio]",
+        "[official video]",
+        "(lyrics)",
+        "[lyrics]",
+        "(visualizer)",
+    ] {
+        if let Some(start) = title.len().checked_sub(suffix.len())
+            && title
+                .get(start..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        {
+            title = title[..start].trim_end();
+        }
+    }
+    let artist = artist
+        .trim()
+        .strip_suffix(" - Topic")
+        .unwrap_or(artist.trim());
+    if let Some((prefix, song)) = title.split_once(" - ")
+        && !prefix.trim().is_empty()
+        && !song.trim().is_empty()
+        && (artist.is_empty() || title != original || prefix.trim().eq_ignore_ascii_case(artist))
+    {
+        return (song.trim(), prefix.trim());
+    }
+    (title, artist)
+}
+
+fn word_highlight_with_duration(position_ms: i128, word_ms: u64, duration_ms: f32) -> f32 {
+    let progress = ((position_ms - i128::from(word_ms)) as f32 / duration_ms).clamp(0., 1.);
     progress * progress * (3. - 2. * progress)
 }
 
@@ -525,12 +588,15 @@ impl super::App {
         let details = self.artwork.details.as_ref();
         let (key, title, artist, duration) = match item {
             QueueItem::Direct(Source::StereoCheck) => return None,
-            QueueItem::Direct(Source::YouTube(track)) => (
-                format!("youtube:{}", track.id.as_str()),
-                track.title.as_str(),
-                track.artist.as_str(),
-                track.duration,
-            ),
+            QueueItem::Direct(Source::YouTube(track)) => {
+                let (title, artist) = online_metadata(&track.title, &track.artist);
+                (
+                    format!("youtube:{}", track.id.as_str()),
+                    title,
+                    artist,
+                    track.duration,
+                )
+            }
             _ => {
                 let mut hash = std::hash::DefaultHasher::new();
                 item.path()?.hash(&mut hash);

@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn empty_artist_metadata_does_not_hide_uploader_or_channel() {
+    for (uploader, channel, expected) in
+        [("Artist", "Channel", "Artist"), (" ", "Channel", "Channel")]
+    {
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "id":"V_Ydoe4Q-Gg", "title":"Song", "artist":"", "uploader":uploader, "channel":channel
+        }))
+        .unwrap();
+        assert_eq!(entry.track().unwrap().artist, expected);
+    }
+}
+
+#[test]
 fn metadata_filters_unavailable_and_invalid_video_ids() -> Result<(), Box<dyn std::error::Error>> {
     let output = r#"{"entries":[{"id":"V_Ydoe4Q-Gg","title":"Song","uploader":"Artist","duration":12.5,"thumbnails":[{"url":"https://i.ytimg.com/test.jpg"}]},{"id":"bad","title":"Invalid"},{"id":"TNRCvG9YtYI","title":"Live","live_status":"is_live"}]}"#;
     let entries: Results = serde_json::from_str(output)?;

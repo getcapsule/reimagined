@@ -29,6 +29,14 @@ Capsule is a music player built with Rust and Iced.
 
 Download a Windows or Linux build from [Releases](https://github.com/getcapsule/reimagined/releases) or the latest successful [workflow run](https://github.com/getcapsule/reimagined/actions/workflows/github.yml). Extract the archive and launch `capsule.exe` on Windows or `./capsule` on Linux.
 
+Windows builds embed the Capsule icon in the executable. Linux archives include `capsule.png` and `capsule.desktop`. To add the app and its icon to your Linux application menu, run these commands from the extracted folder (ensure `~/.local/bin` is on your desktop session's PATH):
+
+```sh
+install -Dm755 capsule "$HOME/.local/bin/capsule"
+install -Dm644 capsule.png "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/capsule.png"
+install -Dm644 capsule.desktop "${XDG_DATA_HOME:-$HOME/.local/share}/applications/capsule.desktop"
+```
+
 1. Browse **Discover** for songs from YouTube Music, or use **Ctrl+K** to search YouTube and your local library.
 2. Use **Open files** to play individual files, or choose your music folder in **Library**.
 3. Use the playlist-add button beside a track to find an existing playlist or create one without leaving your current screen. Right-click tracks for queue and playlist actions. Double-click a playlist track to play it.
