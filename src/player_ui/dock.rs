@@ -13,6 +13,26 @@ use iced::{
 use std::time::Duration;
 
 const PLAYER_PILL_HEIGHT: f32 = 48.;
+const QUEUE_WIDTH: f32 = 244.;
+
+/// Cover size and caption width for the now playing stage, kept proportional to
+/// the window and clear of the floating queue and the bottom controls.
+pub(super) fn now_playing_metrics(
+    window: iced::Size,
+    stage_width: f32,
+    queue_open: bool,
+) -> (f32, f32) {
+    let mut side = (window.height * 0.46)
+        .min(stage_width * 0.55)
+        .min(window.height - 280.)
+        .max(96.);
+    if queue_open {
+        let clearance = (stage_width / 2. - (QUEUE_WIDTH + 28.)) * 2.;
+        side = side.min(clearance.max(240.));
+    }
+    let caption = (side * 1.35).min(stage_width).max(side);
+    (side, caption)
+}
 
 const MUTED: Color = material::SECONDARY;
 const SECONDARY: Color = material::TEXT;
@@ -41,7 +61,7 @@ pub(super) fn control<'a, M: Clone + 'a>(
     active: bool,
 ) -> Element<'a, M> {
     let size = if primary { 34 } else { 27 };
-    let face = glyph.opacity(if msg.is_some() { 1. } else { 0.38 });
+    let face = glyph.opacity(if msg.is_some() { 1. } else { 0.38_f32 });
     let b = super::material::button(
         container(face)
             .center_x(Length::Fill)
@@ -235,7 +255,7 @@ impl App {
             stack![
                 container(body).width(Length::Fill).height(Length::Fill),
                 container(iced::widget::opaque(
-                    container(self.queue_view()).width(244)
+                    container(self.queue_view()).width(QUEUE_WIDTH)
                 ))
                 .padding(iced::Padding::default().bottom(96))
                 .align_right(Length::Fill)
@@ -365,10 +385,28 @@ impl App {
             iced::widget::toggler(self.appearance.blur)
                 .label("Glass blur")
                 .on_toggle(Message::Blur),
+            Space::new().height(8),
+            text("Discord").size(16).font(material::HEADING),
+            iced::widget::toggler(self.presence_enabled)
+                .label("Discord Rich Presence")
+                .on_toggle(Message::DiscordPresence),
+            text("Show your currently playing music on your Discord profile.")
+                .size(12)
+                .color(color!(0x70, 0x70, 0x70)),
         ]
         .max_width(360)
         .spacing(12);
+        if !capsule::discord::configured() {
+            settings = settings.push(
+                text("Discord presence is not configured in this build.")
+                    .size(12)
+                    .color(color!(0x70, 0x70, 0x70)),
+            );
+        }
         if let Some(error) = &self.appearance_error {
+            settings = settings.push(text(error).size(12));
+        }
+        if let Some(error) = &self.presence_error {
             settings = settings.push(text(error).size(12));
         }
         settings.into()
@@ -414,7 +452,10 @@ impl App {
             Transport::Idle => "",
         };
         let title_size = if short || stage_width < 640. { 23 } else { 30 };
-        let mut caption = column![].spacing(5);
+        let mut caption = column![]
+            .spacing(5)
+            .width(Length::Fill)
+            .align_x(Alignment::Center);
         if !status.is_empty() {
             caption = caption.push(text(status).size(14).color(SECONDARY));
         }
@@ -440,16 +481,39 @@ impl App {
                 .spacing(9),
             );
         }
-        container(caption)
+        let (side, caption_width) =
+            now_playing_metrics(self.window_size, stage_width, self.queue_visible);
+        let mut stage = column![]
+            .spacing(18)
+            .width(caption_width)
+            .align_x(Alignment::Center);
+        let cover = self.artwork.details.as_ref().and_then(|d| d.art.as_ref());
+        if let Some(art) = cover {
+            // The clip box has to hug the artwork for its rounded corners to be cut.
+            stage = stage.push(
+                container(
+                    image(&art.cover)
+                        .width(side)
+                        .height(side)
+                        .border_radius(material::RADIUS),
+                )
+                .width(side)
+                .height(side)
+                .clip(true),
+            );
+        } else if self.artwork.loading() {
+            stage = stage.push(super::skeleton::block(side, side));
+        }
+        container(stage.push(caption))
             .padding(inset)
-            .align_bottom(Length::Fill)
-            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
             .clip(true)
             .into()
     }
 
     fn queue_view(&self) -> Element<'_, Message> {
-        let mut rows = column![].spacing(6);
+        let mut rows = column![].spacing(8);
         for (index, item) in self.queue.entries().iter().enumerate() {
             let selected = index == self.queue.index();
             let title = if selected {
@@ -486,7 +550,7 @@ impl App {
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
-                    .padding([4, 6])
+                    .padding([6, 8])
                     .style(if selected {
                         soft_button
                     } else {
@@ -640,7 +704,7 @@ impl App {
                 Message::Scrub,
             )
             .height(18)
-            .step(0.05)
+            .step(0.05_f32)
             .on_release(Message::Seek)
             .style(|theme, status| {
                 let mut s = slider::default(theme, status).with_circular_handle(
