@@ -669,6 +669,7 @@ name = "capsule"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "capsule-lyrics",
  "cpal",
  "dirs",
  "fastrand",
@@ -695,6 +696,21 @@ dependencies = [
  "windows-sys 0.61.2",
  "yt-dlp",
  "zip",
+]
+
+[[package]]
+name = "capsule-lyrics"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "icu_normalizer",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
 ]
 
 [[package]]
@@ -2377,6 +2393,7 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
+ "utf8_iter",
  "zerovec",
 ]
 

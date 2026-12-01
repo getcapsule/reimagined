@@ -1,0 +1,21 @@
+[package]
+name = "capsule-lyrics"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data", "utf8_iter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["net", "io-util", "test-util"] }

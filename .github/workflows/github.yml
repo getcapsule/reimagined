@@ -52,6 +52,7 @@ jobs:
             exit 1
           fi
       - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path crates/capsule-lyrics/Cargo.toml --check
 
   build:
     name: ${{ matrix.name }}
@@ -111,6 +112,11 @@ jobs:
         env:
           CAPSULE_DATA_DIR: ${{ runner.temp }}/capsule-ci
         run: cargo test --locked --release --target ${{ matrix.target }}
+
+      - name: Lyrics engine checks
+        run: |
+          cargo clippy --locked --manifest-path crates/capsule-lyrics/Cargo.toml --target-dir target --release --all-targets --target ${{ matrix.target }} -- -D warnings
+          cargo test --locked --manifest-path crates/capsule-lyrics/Cargo.toml --target-dir target --release --target ${{ matrix.target }} -- --include-ignored
 
       - name: Build release executable
         run: cargo build --locked --release --bin capsule --target ${{ matrix.target }}

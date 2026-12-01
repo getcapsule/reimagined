@@ -1,6 +1,54 @@
 use super::*;
 use std::{thread, time::Instant};
 
+#[test]
+fn playlist_picker_keeps_browsing_and_ignores_results_from_a_closed_picker() -> anyhow::Result<()> {
+    use capsule::library::playlists::Store;
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let list = store.create("Evening", &[])?;
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.search.open = true;
+    let _ = app.update(Message::SaveTrack(SavedTrack::StereoCheck));
+    let stale = app.picker_revision;
+    assert!(matches!(app.screen, Screen::Discover));
+    assert!(app.search.open);
+    let _ = app.update(Message::ClosePlaylistPicker);
+    let _ = app.update(Message::SaveTrack(SavedTrack::StereoCheck));
+    let revision = app.picker_revision;
+    let _ = app.update(Message::PlaylistPicker(
+        stale,
+        playlists::Msg::Loaded(Ok(std::sync::Arc::new(list.clone()))),
+    ));
+    assert!(app.playlist_picker.as_ref().unwrap().contents().is_none());
+    let _ = app.update(Message::PlaylistPicker(
+        revision,
+        playlists::Msg::Listed(Ok((store.clone(), store.list()?))),
+    ));
+    let task = app.update(Message::PlaylistPicker(
+        revision,
+        playlists::Msg::Select(list.playlist.id),
+    ));
+    let _ = app.update(Message::ClosePlaylistPicker);
+    assert!(app.playlist_picker.is_some());
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(drive(&mut app, task));
+    assert_eq!(store.contents(list.playlist.id)?.entries.len(), 1);
+    let _ = app.update(Message::CloseMenu);
+    assert!(app.playlist_picker.is_none());
+    assert!(matches!(app.screen, Screen::Discover));
+    assert!(app.search.open);
+    assert!(app.queue.entries().is_empty());
+    assert!(matches!(app.transport, Transport::Idle));
+    Ok(())
+}
+
 fn wait_for(app: &mut App, ready: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !ready(app) {
@@ -785,6 +833,25 @@ fn sidebar_and_empty_queue_toggle_through_visible_buttons() -> anyhow::Result<()
         let _ = app.update(messages.pop().unwrap());
         assert_eq!(app.sidebar_expanded, sidebar);
         assert_eq!(app.queue_is_open(), queue);
+    }
+    for size in [WINDOW_SIZE, iced::Size::new(570., 700.)] {
+        app.window_size = size;
+        let mut ui = UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(iced::Point::new(size.width - 102.5, size.height - 33.)),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::ShowLyrics]),
+            "the lyrics button fits beside volume and queue at either window width"
+        );
     }
     Ok(())
 }

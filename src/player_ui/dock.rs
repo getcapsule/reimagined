@@ -220,6 +220,7 @@ impl App {
                 .into(),
             Screen::Library => self.library.view(self.appearance).map(Message::Library),
             Screen::Playlists => self.playlists.view(&self.logo).map(Message::Playlists),
+            Screen::Lyrics => self.lyrics.view(self.content_width()),
             Screen::Settings => self.settings(),
             Screen::Audio => scrollable(
                 column![
@@ -473,24 +474,35 @@ impl App {
                 label = label.push(text(format!("Skipped: {reason}")).size(12).color(MUTED));
             }
             rows = rows.push(super::context::row(
-                super::material::button(
-                    row![
-                        text(format!("{:02}", index + 1))
-                            .width(24)
-                            .size(13)
-                            .color(if selected { SECONDARY } else { MUTED }),
-                        label
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([4, 6])
-                .style(if selected {
-                    soft_button
-                } else {
-                    super::material::text_button
-                })
-                .on_press(Message::Select(index)),
+                row![
+                    super::material::button(
+                        row![
+                            text(format!("{:02}", index + 1))
+                                .width(24)
+                                .size(13)
+                                .color(if selected { SECONDARY } else { MUTED }),
+                            label
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(if selected {
+                        soft_button
+                    } else {
+                        super::material::text_button
+                    })
+                    .on_press(Message::Select(index)),
+                    control(
+                        icon!("playlist-add"),
+                        "Add to playlist",
+                        Some(Message::SaveTrack(item.saved())),
+                        false,
+                        false
+                    )
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
                 move |point| Message::QueueMenu(index, point),
             ));
         }
@@ -707,6 +719,17 @@ impl App {
         .align_y(Alignment::Center);
         let options = row![
             control(
+                icon!("lyrics"),
+                if self.screen == Screen::Lyrics {
+                    "Hide lyrics"
+                } else {
+                    "Show lyrics"
+                },
+                Some(Message::ShowLyrics),
+                false,
+                self.screen == Screen::Lyrics
+            ),
+            control(
                 icon!("audio"),
                 "Volume",
                 Some(Message::ToggleVolume),
@@ -759,7 +782,7 @@ impl App {
                 self.appearance,
                 container(options).center_y(Length::Fill),
                 [8, 10],
-                82,
+                117,
                 PLAYER_PILL_HEIGHT,
             )),
         ]

@@ -274,6 +274,18 @@ impl Pane {
                     revision: self.revision,
                     index: i,
                 }));
+                let item = row![
+                    item,
+                    dock::control(
+                        dock::icon!("playlist-add"),
+                        "Add to playlist",
+                        Some(Message::SaveTrack(track.clone())),
+                        false,
+                        false,
+                    )
+                ]
+                .spacing(4)
+                .align_y(iced::Alignment::Center);
                 rows = rows.push(context::row(item, move |point| {
                     Message::TrackMenu(track.clone(), point)
                 }));
@@ -288,7 +300,7 @@ impl Pane {
             for (i, command) in commands.into_iter().enumerate() {
                 let icon = match command {
                     Command::Library => dock::icon!("library"),
-                    Command::Playlists => dock::icon!("playlists"),
+                    Command::Playlists => dock::icon!("playlist-add"),
                     Command::OpenFiles => dock::icon!("folder"),
                     Command::Settings => dock::icon!("settings"),
                 };

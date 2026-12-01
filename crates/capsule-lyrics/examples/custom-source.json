@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "id": "example-api",
+  "name": "Example lyrics API",
+  "endpoint": "https://example.invalid/api/lyrics",
+  "query": {
+    "title": "{title}",
+    "artist": "{artist}",
+    "album": "{album}",
+    "duration": "{duration}"
+  },
+  "headers": {
+    "Authorization": {
+      "env": "MY_LYRICS_API_KEY",
+      "prefix": "Bearer "
+    }
+  },
+  "response": {
+    "records": "/results",
+    "title": "/title",
+    "artist": "/artist",
+    "album": "/album",
+    "duration": "/duration",
+    "duration_unit": "seconds",
+    "instrumental": "/instrumental",
+    "plain": "/plain",
+    "synced": "/lrc"
+  }
+}

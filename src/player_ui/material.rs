@@ -168,13 +168,24 @@ pub(super) fn text_button(
     style
 }
 
-pub(super) fn subtle_button(
-    theme: &Theme,
+pub(super) fn menu_item(
+    _: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    let mut style = iced::widget::button::subtle(theme, status);
-    style.border.radius = RADIUS.into();
-    style
+    let active = matches!(
+        status,
+        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+    );
+    iced::widget::button::Style {
+        background: active.then(|| Color::from_rgba(1., 1., 1., 0.09).into()),
+        text_color: if status == iced::widget::button::Status::Disabled {
+            SECONDARY
+        } else {
+            TEXT
+        },
+        border: Border::default().rounded(6),
+        ..Default::default()
+    }
 }
 
 pub(super) fn tooltip(theme: &Theme) -> container::Style {

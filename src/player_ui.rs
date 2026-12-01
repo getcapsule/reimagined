@@ -7,6 +7,7 @@ mod dock;
 #[cfg(windows)]
 mod frame;
 mod library;
+mod lyrics;
 mod material;
 mod playlists;
 mod search;
@@ -144,6 +145,7 @@ enum Screen {
     Player,
     Library,
     Playlists,
+    Lyrics,
 }
 
 struct App {
@@ -151,6 +153,10 @@ struct App {
     youtube: std::sync::Arc<capsule::providers::youtube::Youtube>,
     library: library::Pane,
     playlists: playlists::Pane,
+    lyrics: lyrics::Pane,
+    lyrics_playback: u64,
+    playlist_picker: Option<playlists::Pane>,
+    picker_revision: u64,
     screen: Screen,
     theme: Theme,
     player: Player,
@@ -182,6 +188,8 @@ struct App {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Lyrics(lyrics::Msg),
+    ShowLyrics,
     Search(search::Msg),
     ShowDiscover,
     RefreshDiscover,
@@ -211,6 +219,8 @@ enum Message {
     QueueMenu(usize, iced::Point),
     Enqueue(SavedTrack),
     SaveTrack(SavedTrack),
+    PlaylistPicker(u64, playlists::Msg),
+    ClosePlaylistPicker,
     ShowSettings,
     Opacity(u8),
     Blur(bool),
@@ -259,6 +269,10 @@ impl App {
             youtube: Default::default(),
             library: library::Pane::default(),
             playlists: playlists::Pane::default(),
+            lyrics: lyrics::Pane::default(),
+            lyrics_playback: 0,
+            playlist_picker: None,
+            picker_revision: 0,
             screen: Screen::Discover,
             queue: paths.map(Source::File).map(QueueItem::Direct).collect(),
             menu: None,
@@ -300,6 +314,11 @@ impl App {
     }
 
     fn start(&mut self, offset: Duration, playing: bool) {
+        self.lyrics_playback = self.lyrics_playback.wrapping_add(1);
+        self.reopen(offset, playing);
+    }
+
+    fn reopen(&mut self, offset: Duration, playing: bool) {
         if self.queue.current().is_none() {
             return;
         }
@@ -349,6 +368,9 @@ impl App {
         if let Some(index) =
             (start..self.queue.entries().len()).find(|i| !self.skipped.contains_key(i))
         {
+            if self.queue.index() != index {
+                self.lyrics_playback = self.lyrics_playback.wrapping_add(1);
+            }
             self.queue.select(index);
         }
     }
@@ -484,7 +506,7 @@ impl App {
                 self.transport,
                 Transport::Paused(_) | Transport::Opening { playing: false, .. }
             );
-            self.start(offset, playing);
+            self.reopen(offset, playing);
         } else {
             self.skipped.clear();
         }
@@ -492,7 +514,9 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let action = self.handle(message);
-        Task::batch([action, self.sync_art()])
+        let artwork = self.sync_art();
+        let lyrics = self.sync_lyrics();
+        Task::batch([action, artwork, lyrics])
     }
 
     fn set_appearance(&mut self, next: material::Appearance) -> Task<Message> {
@@ -507,6 +531,14 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         self.poll();
         match message {
+            Message::Lyrics(msg) => return self.lyrics.update(msg).map(Message::Lyrics),
+            Message::ShowLyrics => {
+                self.screen = if self.screen == Screen::Lyrics {
+                    Screen::Player
+                } else {
+                    Screen::Lyrics
+                }
+            }
             Message::Search(msg) => {
                 self.volume_open = false;
                 return self.search_action(msg);
@@ -528,6 +560,9 @@ impl App {
             }
             Message::CloseVolume => self.volume_open = false,
             Message::CloseMenu => {
+                if self.playlist_picker.is_some() {
+                    return self.update(Message::ClosePlaylistPicker);
+                }
                 self.volume_open = false;
                 self.menu = None;
                 if self.search.open {
@@ -546,6 +581,11 @@ impl App {
             Message::Library(library::Msg::TrackMenu(i, point)) => {
                 if let Some(track) = self.library.tracks().and_then(|tracks| tracks.get(i)) {
                     self.track_menu(SavedTrack::File(track.clone()), point);
+                }
+            }
+            Message::Library(library::Msg::SaveTrack(i)) => {
+                if let Some(track) = self.library.tracks().and_then(|tracks| tracks.get(i)) {
+                    return self.update(Message::SaveTrack(SavedTrack::File(track.clone())));
                 }
             }
             Message::Playlists(playlists::Msg::TrackMenu(i, point)) => {
@@ -569,6 +609,16 @@ impl App {
                     self.menu = Some((point, actions));
                 }
             }
+            Message::Playlists(playlists::Msg::SaveTrack(i)) => {
+                if !self.playlists.busy()
+                    && let Some(track) = self
+                        .playlists
+                        .contents()
+                        .and_then(|list| list.entries.get(i))
+                {
+                    return self.update(Message::SaveTrack(track.track.clone()));
+                }
+            }
             Message::Enqueue(track) => {
                 self.menu = None;
                 let index = self.queue.entries().len();
@@ -583,9 +633,56 @@ impl App {
                 }
             }
             Message::SaveTrack(track) => {
-                self.search.open = false;
                 self.menu = None;
-                return self.open_playlists(playlists::Mode::AddTrack(track));
+                self.picker_revision += 1;
+                let revision = self.picker_revision;
+                let mut picker = playlists::Pane::default();
+                let task = picker.open(playlists::Mode::AddTrack(track));
+                self.playlist_picker = Some(picker);
+                return task.map(move |msg| Message::PlaylistPicker(revision, msg));
+            }
+            Message::PlaylistPicker(revision, msg) => {
+                if revision == self.picker_revision
+                    && let Some(picker) = &mut self.playlist_picker
+                {
+                    let focus = if matches!(msg, playlists::Msg::Listed(Ok(_))) {
+                        iced::widget::operation::focus("playlist-picker-filter")
+                    } else {
+                        Task::none()
+                    };
+                    let refresh = if let playlists::Msg::Loaded(Ok(contents)) = &msg
+                        && self
+                            .playlists
+                            .contents()
+                            .is_some_and(|list| list.playlist.id == contents.playlist.id)
+                    {
+                        self.playlists
+                            .update(playlists::Msg::Loaded(Ok(contents.clone())))
+                            .map(Message::Playlists)
+                    } else {
+                        Task::none()
+                    };
+                    return Task::batch([
+                        refresh,
+                        focus,
+                        picker
+                            .update(msg)
+                            .map(move |msg| Message::PlaylistPicker(revision, msg)),
+                    ]);
+                }
+            }
+            Message::ClosePlaylistPicker => {
+                if self
+                    .playlist_picker
+                    .as_ref()
+                    .is_some_and(playlists::Pane::saving)
+                {
+                    return Task::none();
+                }
+                self.playlist_picker = None;
+                if self.search.open {
+                    return iced::widget::operation::focus(search::INPUT);
+                }
             }
             Message::ShowSettings => self.screen = Screen::Settings,
             Message::Opacity(value) => {
@@ -762,7 +859,7 @@ impl App {
                             self.transport = Transport::Ended(end);
                         }
                     } else {
-                        self.start(Duration::from_secs_f32(secs), playing);
+                        self.reopen(Duration::from_secs_f32(secs), playing);
                     }
                 }
             }
@@ -773,7 +870,7 @@ impl App {
                         self.transport,
                         Transport::Playing(_) | Transport::Opening { playing: true, .. }
                     );
-                    self.start(self.position(), playing);
+                    self.reopen(self.position(), playing);
                 }
             }
         }
@@ -781,7 +878,7 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let dismiss = if self.menu.is_some() || self.volume_open {
+        let dismiss = if self.menu.is_some() || self.volume_open || self.playlist_picker.is_some() {
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -797,11 +894,17 @@ impl App {
         let resize = Subscription::batch([
             resize,
             dismiss,
-            search::keys(self.search.open && self.menu.is_none()),
+            if self.playlist_picker.is_none() {
+                search::keys(self.search.open && self.menu.is_none())
+            } else {
+                Subscription::none()
+            },
         ]);
         let period = match self.transport {
+            Transport::Playing(_) if self.lyrics.animates_words() => 16,
             Transport::Opening { .. } | Transport::Playing(_) => 100,
             Transport::Paused(_) => 500,
+            _ if self.lyrics.visible() => 250,
             _ => return resize,
         };
         Subscription::batch([
@@ -830,6 +933,30 @@ impl App {
                 .padding(iced::Padding::new(12.).top((self.window_size.height * 0.16).min(110.))),
             );
         }
+        if let Some(picker) = &self.playlist_picker {
+            return layers
+                .push(opaque(
+                    mouse_area(
+                        container(Space::new().width(iced::Fill).height(iced::Fill)).style(|_| {
+                            iced::widget::container::Style {
+                                background: Some(Color::from_rgba(0., 0., 0., 0.42).into()),
+                                ..Default::default()
+                            }
+                        }),
+                    )
+                    .on_press(Message::ClosePlaylistPicker),
+                ))
+                .push(
+                    container(opaque(picker.picker_view(
+                        self.picker_revision,
+                        self.appearance,
+                        self.window_size,
+                    )))
+                    .center_x(iced::Fill)
+                    .center_y(iced::Fill),
+                )
+                .into();
+        }
         let Some((point, actions)) = &self.menu else {
             return layers.into();
         };
@@ -840,10 +967,11 @@ impl App {
         let mut items = column![];
         for (label, action) in actions {
             items = items.push(
-                material::button(text(*label).size(13))
+                material::button(container(text(*label).size(13)).center_y(iced::Fill))
                     .width(iced::Fill)
                     .height(32)
-                    .style(material::subtle_button)
+                    .padding([0, 10])
+                    .style(material::menu_item)
                     .on_press(action.clone()),
             );
         }

@@ -21,15 +21,90 @@ pub(super) enum Mode {
     AddTrack(SavedTrack),
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::futures::StreamExt;
+
+    async fn drive(pane: &mut Pane, task: Task<Msg>) {
+        let mut pending = vec![task];
+        while let Some(task) = pending.pop() {
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while let Some(iced_runtime::Action::Output(msg)) = stream.next().await {
+                    pending.push(pane.update(msg));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picker_adds_once_and_keeps_confirmation_without_loading_artwork() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let list = store.create("Evening", &[])?;
+        let mut pane = Pane {
+            mode: Mode::AddTrack(SavedTrack::StereoCheck),
+            ..Default::default()
+        };
+        let _ = pane.update(Msg::Listed(Ok((store.clone(), store.list()?))));
+        let task = pane.update(Msg::Select(list.playlist.id));
+        assert!(pane.busy());
+        let duplicate = pane.update(Msg::Select(list.playlist.id));
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        runtime.block_on(drive(&mut pane, duplicate));
+        runtime.block_on(drive(&mut pane, task));
+        assert!(!pane.busy());
+        assert_eq!(pane.contents().unwrap().playlist.name, "Evening");
+        assert_eq!(
+            Store::open(dir.path())?
+                .contents(list.playlist.id)?
+                .entries
+                .len(),
+            1
+        );
+        assert!(pane.covers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn picker_preserves_track_after_create_error_and_can_create_another_playlist()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.create("Evening", &[])?;
+        let mut pane = Pane {
+            mode: Mode::AddTrack(SavedTrack::StereoCheck),
+            ..Default::default()
+        };
+        let _ = pane.update(Msg::Listed(Ok((store.clone(), store.list()?))));
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let _ = pane.update(Msg::Name("evening".into()));
+        let task = pane.update(Msg::Create);
+        runtime.block_on(drive(&mut pane, task));
+        assert!(!pane.error.is_empty());
+        assert!(pane.contents().is_none());
+        let _ = pane.update(Msg::Name("Morning".into()));
+        let task = pane.update(Msg::Create);
+        runtime.block_on(drive(&mut pane, task));
+        assert!(pane.error.is_empty());
+        let saved = pane.contents().unwrap();
+        assert_eq!(saved.playlist.name, "Morning");
+        assert_eq!(store.contents(saved.playlist.id)?.entries.len(), 1);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Msg {
     Listed(Result<(Store, Vec<Playlist>), String>),
     List,
     Retry,
     Name(String),
+    Filter(String),
     Create,
     Select(PlaylistId),
     TrackMenu(usize, iced::Point),
+    SaveTrack(usize),
     Edit(Edit),
     Loaded(Result<Arc<Contents>, String>),
     Play(usize),
@@ -48,11 +123,15 @@ pub(super) struct Pane {
     covers: HashMap<super::artwork::Key, Option<Handle>>,
     mode: Mode,
     name: String,
+    filter: String,
     error: String,
     busy: bool,
 }
 
 impl Pane {
+    pub(super) fn saving(&self) -> bool {
+        self.busy && self.db.is_some()
+    }
     pub(super) fn busy(&self) -> bool {
         self.busy
     }
@@ -113,6 +192,10 @@ impl Pane {
                 self.busy = false;
                 match result {
                     Ok(contents) => {
+                        if matches!(self.mode, Mode::AddTrack(_)) {
+                            self.contents = Some(contents);
+                            return Task::none();
+                        }
                         self.contents = Some(contents.clone());
                         self.mode = Mode::Browse;
                         self.name.clear();
@@ -194,6 +277,7 @@ impl Pane {
             Msg::Retry => return self.list(),
             Msg::List => return self.open(Mode::Browse),
             Msg::Name(s) => self.name = s,
+            Msg::Filter(s) => self.filter = s,
             Msg::Create => {
                 let tracks = match &self.mode {
                     Mode::SaveQueue(items) => Arc::clone(items),
@@ -216,7 +300,7 @@ impl Pane {
                     return self.load(move |db| db.edit(id, edit));
                 }
             }
-            Msg::TrackMenu(..) | Msg::Play(_) => {}
+            Msg::TrackMenu(..) | Msg::SaveTrack(_) | Msg::Play(_) => {}
         }
         Task::none()
     }
@@ -283,7 +367,19 @@ impl Pane {
                     .border_radius(super::material::RADIUS)
                     .into(),
                 };
-                let row = row![cover, label].align_y(Alignment::Center).spacing(10);
+                let row = row![
+                    cover,
+                    label,
+                    super::dock::control(
+                        super::dock::icon!("playlist-add"),
+                        "Add to playlist",
+                        ready.then_some(Msg::SaveTrack(i)),
+                        false,
+                        false,
+                    )
+                ]
+                .align_y(Alignment::Center)
+                .spacing(10);
                 rows = if ready {
                     rows.push(super::context::row(
                         iced::widget::mouse_area(row).on_double_click(Msg::Play(i)),
@@ -307,7 +403,7 @@ impl Pane {
                     "Save queue"
                 }
                 Mode::AddTrack(track) => {
-                    col = col.push(text(format!("Add “{}” to a playlist", track.title())).size(17));
+                    col = col.push(text(format!("Add '{}' to a playlist", track.title())).size(17));
                     "Create and add"
                 }
                 Mode::Browse => {
@@ -345,5 +441,116 @@ impl Pane {
             }
         }
         col.into()
+    }
+
+    pub(super) fn picker_view(
+        &self,
+        revision: u64,
+        appearance: super::material::Appearance,
+        size: iced::Size,
+    ) -> Element<'_, super::Message> {
+        use super::{Message, dock, material};
+        let close = || {
+            dock::control(
+                dock::icon!("chevron-left"),
+                "Close playlist picker",
+                Some(Message::ClosePlaylistPicker),
+                false,
+                false,
+            )
+        };
+        let header = row![
+            text("Add to playlist").size(20).font(material::HEADING),
+            horizontal_space(),
+            close()
+        ]
+        .align_y(Alignment::Center);
+        let mut page = column![header].spacing(12);
+        if let Some(contents) = &self.contents {
+            page = page
+                .push(text(format!("Added to {}", contents.playlist.name)).size(15))
+                .push(material::button("Done").on_press(Message::ClosePlaylistPicker));
+        } else {
+            if let Mode::AddTrack(track) = &self.mode {
+                page = page.push(text(track.title()).size(13).color(material::SECONDARY));
+            }
+            let map = move |msg| Message::PlaylistPicker(revision, msg);
+            if !self.error.is_empty() {
+                page = page.push(text(&self.error).size(13));
+            }
+            if self.db.is_none() {
+                page = if self.busy {
+                    page.push(text("Loading playlists...").size(13))
+                } else {
+                    page.push(material::button("Retry").on_press(map(Msg::Retry)))
+                };
+            } else {
+                let ready = !self.busy;
+                page = page.push(
+                    text_input("Find a playlist", &self.filter)
+                        .id("playlist-picker-filter")
+                        .style(material::input)
+                        .on_input(move |s| map(Msg::Filter(s))),
+                );
+                let query = self.filter.trim().to_lowercase();
+                let mut lists = column![].spacing(3);
+                let mut count = 0;
+                for playlist in self
+                    .lists
+                    .iter()
+                    .filter(|p| p.name.to_lowercase().contains(&query))
+                {
+                    count += 1;
+                    lists = lists.push(
+                        material::button(
+                            row![
+                                dock::icon!("playlist-add"),
+                                text(&playlist.name).size(14),
+                                horizontal_space()
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([9, 10])
+                        .width(Length::Fill)
+                        .style(material::menu_item)
+                        .on_press_maybe(ready.then(|| map(Msg::Select(playlist.id)))),
+                    );
+                }
+                if count == 0 {
+                    lists = lists.push(
+                        text(if self.lists.is_empty() {
+                            "Create your first playlist below."
+                        } else {
+                            "No matching playlists."
+                        })
+                        .size(13)
+                        .color(material::SECONDARY),
+                    );
+                }
+                page = page.push(scrollable(lists).height((size.height * 0.3).clamp(60., 240.)));
+                let create = (ready && !self.name.trim().is_empty()).then(|| map(Msg::Create));
+                page = page.push(
+                    row![
+                        text_input("New playlist name", &self.name)
+                            .style(material::input)
+                            .on_input(move |s| map(Msg::Name(s)))
+                            .on_submit_maybe(create.clone()),
+                        material::button("Create and add").on_press_maybe(create)
+                    ]
+                    .spacing(8),
+                );
+                if self.busy {
+                    page = page.push(text("Adding track...").size(13));
+                }
+            }
+        }
+        material::floating(
+            appearance,
+            page,
+            18,
+            (size.width - 32.).clamp(240., 440.),
+            Length::Shrink,
+        )
     }
 }

@@ -31,8 +31,9 @@ Download a Windows or Linux build from [Releases](https://github.com/getcapsule/
 
 1. Browse **Discover** for songs from YouTube Music, or use **Ctrl+K** to search YouTube and your local library.
 2. Use **Open files** to play individual files, or choose your music folder in **Library**.
-3. Right-click tracks to add them to the queue or a playlist. Double-click a playlist track to play it.
+3. Use the playlist-add button beside a track to find an existing playlist or create one without leaving your current screen. Right-click tracks for queue and playlist actions. Double-click a playlist track to play it.
 4. Open **Settings** to adjust glass opacity and background blur. The sidebar and queue can be shown or hidden from their buttons.
+5. Open **Lyrics** beside the volume and queue controls. Choose Automatic, LRCLIB, NetEase, or KuGou; timed lyrics follow playback, with animated word highlighting when exact timestamps are available. Other songs retain line highlighting or plain lyrics. Lyrics requests run only while this panel is open.
 
 Internet access is required for online discovery and playback. Capsule sets up yt-dlp and a JavaScript runtime when needed.
 
@@ -45,6 +46,7 @@ Internet access is required for online discovery and playback. Capsule sets up y
 | `src/audio/` | Symphonia/libopus decoding, Rubato resampling, and buffered playback through ringbuf and CPAL. |
 | `src/providers/` | YouTube metadata, discovery, and stream resolution through the yt-dlp 1.4.6 crate. |
 | `src/library/` | Local file indexing, metadata, and saved playlists in SQLite. |
+| `crates/capsule-lyrics/` | Renderer-independent lyrics engine with LRCLIB, NetEase, KuGou, custom JSON sources, and a bounded SQLite cache. Exported as `capsule::lyrics`; see its [integration guide](crates/capsule-lyrics/README.md). |
 | `src/queue.rs` | Playback order, queue navigation, and shuffle. |
 | `src/player_ui/` | Iced views, iced_glass surfaces, artwork, search, and desktop window controls. |
 

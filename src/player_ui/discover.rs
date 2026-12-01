@@ -342,7 +342,21 @@ impl Pane {
                 revision: self.revision,
                 index,
             });
-        super::context::row(button, move |point| {
+        let content = row![
+            button,
+            dock::control(
+                dock::icon!("playlist-add"),
+                "Add to playlist",
+                Some(Message::SaveTrack(
+                    capsule::library::playlists::SavedTrack::YouTube(pick.track.clone())
+                )),
+                false,
+                false,
+            )
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        super::context::row(content, move |point| {
             Message::TrackMenu(
                 capsule::library::playlists::SavedTrack::YouTube(pick.track.clone()),
                 point,
@@ -465,34 +479,48 @@ impl Pane {
             row![].spacing(12),
             |cards, (index, pick)| {
                 cards.push(super::context::row(
-                    material::button(
-                        column![
-                            art(pick, card_width, card_width * 0.75),
-                            container(
-                                column![
-                                    text(&pick.track.title)
-                                        .size(15)
-                                        .font(material::HEADING)
-                                        .wrapping(text::Wrapping::None),
-                                    text(&pick.track.artist)
-                                        .size(12)
-                                        .color(MUTED)
-                                        .wrapping(text::Wrapping::None),
-                                ]
-                                .spacing(5)
-                            )
-                            .width(card_width)
-                            .clip(true),
-                        ]
-                        .spacing(10),
-                    )
-                    .style(material::text_button)
-                    .padding(0)
-                    .width(card_width)
-                    .on_press(Message::DiscoverPlay {
-                        revision: self.revision,
-                        index,
-                    }),
+                    column![
+                        material::button(
+                            column![
+                                art(pick, card_width, card_width * 0.75),
+                                container(
+                                    column![
+                                        text(&pick.track.title)
+                                            .size(15)
+                                            .font(material::HEADING)
+                                            .wrapping(text::Wrapping::None),
+                                        text(&pick.track.artist)
+                                            .size(12)
+                                            .color(MUTED)
+                                            .wrapping(text::Wrapping::None),
+                                    ]
+                                    .spacing(5)
+                                )
+                                .width(card_width)
+                                .clip(true),
+                            ]
+                            .spacing(10),
+                        )
+                        .style(material::text_button)
+                        .padding(0)
+                        .width(card_width)
+                        .on_press(Message::DiscoverPlay {
+                            revision: self.revision,
+                            index,
+                        }),
+                        dock::control(
+                            dock::icon!("playlist-add"),
+                            "Add to playlist",
+                            Some(Message::SaveTrack(
+                                capsule::library::playlists::SavedTrack::YouTube(
+                                    pick.track.clone()
+                                )
+                            )),
+                            false,
+                            false
+                        )
+                    ]
+                    .spacing(4),
                     move |point| {
                         Message::TrackMenu(
                             capsule::library::playlists::SavedTrack::YouTube(pick.track.clone()),

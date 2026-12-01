@@ -28,6 +28,7 @@ pub(super) enum Msg {
     Tracks(u64, Result<Arc<[Track]>, String>),
     Play,
     TrackMenu(usize, iced::Point),
+    SaveTrack(usize),
 }
 
 #[derive(Default)]
@@ -306,7 +307,14 @@ impl Pane {
                             row![
                                 text((i + 1).to_string()).width(40),
                                 column![text(t.title.as_str()), text(t.artist.as_str()).size(13)]
-                                    .width(Length::Fill)
+                                    .width(Length::Fill),
+                                super::dock::control(
+                                    super::dock::icon!("playlist-add"),
+                                    "Add to playlist",
+                                    Some(Msg::SaveTrack(i)),
+                                    false,
+                                    false
+                                )
                             ],
                             move |point| Msg::TrackMenu(i, point),
                         ))
