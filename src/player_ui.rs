@@ -1,4 +1,5 @@
 use capsule::audio::{AudioError, Event, OutputDevice, Playback, Player, Source, TrackInfo};
+use capsule::discord::{DiscordPresence, NowPlaying, PlaybackState, Preference, TrackPresence};
 mod artwork;
 mod background;
 mod context;
@@ -168,6 +169,9 @@ struct App {
     artwork: artwork::Artwork,
     appearance: material::Appearance,
     appearance_error: Option<String>,
+    presence: DiscordPresence,
+    presence_enabled: bool,
+    presence_error: Option<String>,
     logo: iced::widget::image::Handle,
     shuffle_order: Option<Vec<usize>>,
     repeat: bool,
@@ -224,6 +228,7 @@ enum Message {
     ShowSettings,
     Opacity(u8),
     Blur(bool),
+    DiscordPresence(bool),
     #[cfg(windows)]
     Maximized(bool),
     Resize(Size),
@@ -262,6 +267,7 @@ impl App {
         paths: impl Iterator<Item = PathBuf>,
         devices: Vec<OutputDevice>,
     ) -> Self {
+        let preference = Preference::load();
         let mut app = App {
             theme,
             player,
@@ -282,6 +288,9 @@ impl App {
             artwork: Default::default(),
             appearance: material::Appearance::load(),
             appearance_error: None,
+            presence: DiscordPresence::start(preference.enabled),
+            presence_enabled: preference.enabled,
+            presence_error: None,
             logo: iced::widget::image::Handle::from_bytes(
                 include_bytes!("../assets/logo.png").as_slice(),
             ),
@@ -304,6 +313,7 @@ impl App {
         if app.queue.current().is_some() {
             app.start(Duration::ZERO, true);
         }
+        app.publish_presence();
         app
     }
     fn load(&mut self, sources: impl IntoIterator<Item = QueueItem>) {
@@ -516,7 +526,32 @@ impl App {
         let action = self.handle(message);
         let artwork = self.sync_art();
         let lyrics = self.sync_lyrics();
+        self.publish_presence();
         Task::batch([action, artwork, lyrics])
+    }
+
+    fn publish_presence(&self) {
+        if self.presence.active() {
+            self.presence.publish(self.now_playing());
+        }
+    }
+
+    fn now_playing(&self) -> Option<NowPlaying> {
+        let item = self.queue.current()?;
+        let playing = match &self.transport {
+            Transport::Playing(_) => Some(true),
+            Transport::Paused(_) => Some(false),
+            Transport::Opening { playing, .. } => Some(*playing),
+            _ => None,
+        };
+        let position = self.position();
+        presence_snapshot(
+            item,
+            self.artwork.details.as_ref(),
+            playing,
+            position,
+            self.track_duration(position),
+        )
     }
 
     fn set_appearance(&mut self, next: material::Appearance) -> Task<Message> {
@@ -689,6 +724,17 @@ impl App {
                 let mut next = material::Appearance::new(value);
                 next.blur = self.appearance.blur;
                 return self.set_appearance(next);
+            }
+            Message::DiscordPresence(enabled) => {
+                self.presence_enabled = enabled;
+                self.presence.set_enabled(enabled);
+                self.presence_error = capsule::library::data_dir()
+                    .and_then(|dir| Ok(Preference { enabled }.save(&dir)?))
+                    .err()
+                    .map(|error| format!("Could not save Discord presence: {error}"));
+                if enabled {
+                    self.publish_presence();
+                }
             }
             Message::Blur(blur) => {
                 let mut next = self.appearance;
@@ -991,6 +1037,58 @@ impl App {
 fn clock(duration: Duration) -> String {
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn presence_snapshot(
+    item: &QueueItem,
+    details: Option<&artwork::Details>,
+    playing: Option<bool>,
+    position: Duration,
+    duration: Option<Duration>,
+) -> Option<NowPlaying> {
+    let playing = playing?;
+    let title = details
+        .and_then(|details| details.title.clone())
+        .unwrap_or_else(|| item.title().to_owned());
+    let artist = details
+        .and_then(|details| details.artist.clone())
+        .or_else(|| item_artist(item).map(str::to_owned))
+        .unwrap_or_default();
+    let artwork = match item {
+        QueueItem::Direct(Source::YouTube(track)) => track
+            .thumbnail
+            .clone()
+            .filter(|url| url.starts_with("https://"))
+            .or_else(|| {
+                Some(format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    track.id.as_str()
+                ))
+            }),
+        _ => None,
+    };
+    Some(NowPlaying {
+        track: TrackPresence {
+            title,
+            artist,
+            album: details.and_then(|details| details.album.clone()),
+            artwork,
+        },
+        state: if playing {
+            PlaybackState::Playing { position }
+        } else {
+            PlaybackState::Paused { position }
+        },
+        duration,
+    })
+}
+
+fn item_artist(item: &QueueItem) -> Option<&str> {
+    match item {
+        QueueItem::Indexed(track) => Some(&track.artist),
+        QueueItem::Direct(Source::YouTube(track)) => Some(&track.artist),
+        _ => None,
+    }
 }
 
 fn source_name(source: &Source) -> &str {

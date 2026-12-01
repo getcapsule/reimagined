@@ -1130,6 +1130,72 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
 }
 
 #[test]
+fn presence_snapshot_prefers_metadata_and_youtube_artwork() {
+    let track = capsule::providers::youtube::Track {
+        id: "V_Ydoe4Q-Gg".to_owned().try_into().expect("video id"),
+        title: "Video title".into(),
+        artist: "Uploader".into(),
+        thumbnail: None,
+        duration: Some(Duration::from_secs(200)),
+    };
+    let item = QueueItem::Direct(Source::YouTube(track.into()));
+    let details = artwork::Details {
+        title: Some("Weird Fishes".into()),
+        artist: Some("Radiohead".into()),
+        album: Some("In Rainbows".into()),
+        ..Default::default()
+    };
+    let now = presence_snapshot(
+        &item,
+        Some(&details),
+        Some(true),
+        Duration::from_secs(20),
+        Some(Duration::from_secs(200)),
+    )
+    .expect("active presence");
+    assert_eq!(now.track.title, "Weird Fishes");
+    assert_eq!(now.track.artist, "Radiohead");
+    assert_eq!(now.track.album.as_deref(), Some("In Rainbows"));
+    assert_eq!(
+        now.track.artwork.as_deref(),
+        Some("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg")
+    );
+    assert_eq!(
+        now.state,
+        PlaybackState::Playing {
+            position: Duration::from_secs(20)
+        }
+    );
+    assert_eq!(now.duration, Some(Duration::from_secs(200)));
+    assert!(presence_snapshot(&item, Some(&details), None, Duration::ZERO, None).is_none());
+}
+
+#[test]
+fn presence_snapshot_keeps_local_files_off_the_network() {
+    let item = QueueItem::Direct(Source::File(PathBuf::from("track.flac")));
+    let details = artwork::Details {
+        title: Some("Local song".into()),
+        ..Default::default()
+    };
+    let now = presence_snapshot(
+        &item,
+        Some(&details),
+        Some(false),
+        Duration::from_secs(65),
+        Some(Duration::from_secs(200)),
+    )
+    .expect("active presence");
+    assert!(now.track.artwork.is_none(), "local paths are not URLs");
+    assert_eq!(now.track.title, "Local song");
+    assert_eq!(
+        now.state,
+        PlaybackState::Paused {
+            position: Duration::from_secs(65)
+        }
+    );
+}
+
+#[test]
 fn app_uses_the_supplied_output_devices() -> anyhow::Result<()> {
     let app = App::new(
         Theme::Dark,
@@ -1148,4 +1214,37 @@ fn app_uses_the_supplied_output_devices() -> anyhow::Result<()> {
         ]
     );
     Ok(())
+}
+
+#[test]
+fn now_playing_cover_scales_with_the_window_and_stays_clear_of_the_queue() {
+    let mut small = 0.;
+    let mut normal = 0.;
+    for (width, height) in [
+        (570., 700.),
+        (1100., 740.),
+        (1366., 768.),
+        (1650., 900.),
+        (1920., 1080.),
+    ] {
+        let window = iced::Size::new(width, height);
+        let stage_width = width - 144. - 8. - 44.;
+        for queue_open in [false, true] {
+            let (side, caption) = super::dock::now_playing_metrics(window, stage_width, queue_open);
+            assert!(
+                (96. ..=stage_width).contains(&side),
+                "cover fits at {window:?}"
+            );
+            assert!(side + 150. <= height, "cover and caption fit at {window:?}");
+            assert!(caption >= side && caption <= stage_width);
+            if width == 570. {
+                small = side;
+            } else if width == 1100. {
+                normal = side;
+            } else if width == 1920. {
+                assert!(side > normal, "maximized gives the cover more room");
+            }
+        }
+    }
+    assert!(normal > small, "the cover grows with the window");
 }

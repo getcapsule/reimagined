@@ -21,6 +21,7 @@ pub(super) struct Sleeve {
 pub(super) struct Details {
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub album: Option<String>,
     pub duration: Option<std::time::Duration>,
     pub art: Option<Sleeve>,
 }
@@ -76,6 +77,7 @@ impl Artwork {
                         Ok(Details {
                             title: Some(track.title),
                             artist: Some(track.artist),
+                            album: None,
                             duration: track.duration,
                             art: art.map(|cover| Sleeve { cover }),
                         })
@@ -134,11 +136,14 @@ pub(super) fn remote_cover(url: &str, side: u32) -> Result<Option<Handle>, Strin
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    Ok(thumbnail(&bytes, side).map(|s| s.cover))
+    Ok(thumbnail(&bytes, side, true).map(|s| s.cover))
 }
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
-fn thumbnail(bytes: &[u8], side: u32) -> Option<Sleeve> {
+
+/// Remote frames are cropped from letterboxed sources, so baked-in bars and
+/// side padding have to go before the square crop.
+fn thumbnail(bytes: &[u8], side: u32, letterboxed: bool) -> Option<Sleeve> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -152,11 +157,52 @@ fn thumbnail(bytes: &[u8], side: u32) -> Option<Sleeve> {
         return None;
     }
     let source = reader()?.decode().ok()?;
+    let source = if letterboxed {
+        image::DynamicImage::ImageRgba8(trim_letterbox(source.into_rgba8()))
+    } else {
+        source
+    };
     let thumb = source.resize_to_fill(side, side, image::imageops::FilterType::Triangle);
     let rgba = thumb.into_rgba8();
     Some(Sleeve {
         cover: Handle::from_rgba(side, side, rgba.into_raw()),
     })
+}
+
+/// YouTube's 4:3 thumbnails bake black bars into the frame. Trimming them first
+/// makes the following square crop land on the artwork instead of keeping the
+/// bars and the side padding they leave behind.
+fn trim_letterbox(source: image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = source.dimensions();
+    let dark = |x: u32, y: u32| {
+        let pixel = source.get_pixel(x, y).0;
+        pixel[0] < 16 && pixel[1] < 16 && pixel[2] < 16
+    };
+    let mut top = 0;
+    while top < height && (0..width).all(|x| dark(x, top)) {
+        top += 1;
+    }
+    let mut bottom = height;
+    while bottom > top && (0..width).all(|x| dark(x, bottom - 1)) {
+        bottom -= 1;
+    }
+    let mut left = 0;
+    while left < width && (top..bottom).all(|y| dark(left, y)) {
+        left += 1;
+    }
+    let mut right = width;
+    while right > left && (top..bottom).all(|y| dark(right - 1, y)) {
+        right -= 1;
+    }
+    let (cropped_width, cropped_height) = (right - left, bottom - top);
+    // A genuinely dark cover keeps most of its frame; only trim clear bars.
+    if cropped_width * 2 < width || cropped_height * 2 < height {
+        return source;
+    }
+    if cropped_width == width && cropped_height == height {
+        return source;
+    }
+    image::imageops::crop_imm(&source, left, top, cropped_width, cropped_height).to_image()
 }
 
 pub(super) fn image_file(path: &Path, side: u32) -> Option<Handle> {
@@ -168,7 +214,7 @@ pub(super) fn image_file(path: &Path, side: u32) -> Option<Handle> {
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    thumbnail(&bytes, side).map(|art| art.cover)
+    thumbnail(&bytes, side, false).map(|art| art.cover)
 }
 
 fn folder_art(dir: &Path, side: u32) -> Option<Sleeve> {
@@ -190,7 +236,7 @@ fn folder_art(dir: &Path, side: u32) -> Option<Sleeve> {
         file.take(MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        thumbnail(&bytes, side)
+        thumbnail(&bytes, side, false)
     })
 }
 
@@ -244,11 +290,12 @@ fn read_details(path: &Path, side: u32, resolve_duration: bool) -> Details {
         let tags = || tagged.primary_tag().into_iter().chain(tagged.tags());
         result.title = tags().find_map(|t| t.title().map(|s| s.into_owned()));
         result.artist = tags().find_map(|t| t.artist().map(|s| s.into_owned()));
+        result.album = tags().find_map(|t| t.album().map(|s| s.into_owned()));
         let pictures = || tagged.tags().iter().flat_map(|t| t.pictures());
         result.art = pictures()
             .filter(|p| p.pic_type() == PictureType::CoverFront)
             .chain(pictures().filter(|p| p.pic_type() != PictureType::CoverFront))
-            .find_map(|p| thumbnail(p.data(), side));
+            .find_map(|p| thumbnail(p.data(), side, false));
     }
     if resolve_duration && result.duration.is_none_or(|d| d.is_zero()) {
         result.duration = packet_duration(path);
@@ -312,9 +359,37 @@ mod youtube_art_tests {
     use super::*;
 
     #[test]
+    fn letterboxed_remote_frames_lose_their_bars_and_side_padding() {
+        let mut frame = ::image::RgbaImage::new(480, 360);
+        for (x, y, pixel) in frame.enumerate_pixels_mut() {
+            *pixel = if !(45..315).contains(&y) {
+                ::image::Rgba([0, 0, 0, 255])
+            } else if !(105..375).contains(&x) {
+                ::image::Rgba([180, 20, 40, 255])
+            } else {
+                ::image::Rgba([60, 120, 200, 255])
+            };
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::ImageRgba8(frame)
+            .write_to(&mut png, ::image::ImageFormat::Png)
+            .expect("PNG frame");
+        let sleeve = thumbnail(png.get_ref(), 64, true).expect("trimmed cover");
+        let Handle::Rgba { pixels, .. } = sleeve.cover else {
+            panic!("RGBA cover")
+        };
+        assert!(
+            pixels[2] > 150 && pixels[0] < 120,
+            "the corner is the blue subject, not a bar or padding: {pixels:?}"
+        );
+        let middle = (32 * 64 + 32) * 4;
+        assert!(pixels[middle + 2] > 150 && pixels[middle] < 120);
+    }
+
+    #[test]
     fn webp_thumbnails_decode_into_real_artwork() {
-        let sleeve =
-            thumbnail(include_bytes!("../../tests/fixtures/cover.webp"), 32).expect("WebP cover");
+        let sleeve = thumbnail(include_bytes!("../../tests/fixtures/cover.webp"), 32, false)
+            .expect("WebP cover");
         assert!(matches!(
             sleeve.cover,
             Handle::Rgba {
