@@ -37,9 +37,10 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
             theme.clone(),
             player.clone(),
             paths.iter().cloned(),
-            OutputDevice::available(),
+            vec![OutputDevice::System],
         );
         let task = Task::batch([
+            load_devices(OutputDevice::available),
             app.sync_art(),
             app.discover.refresh(app.youtube.clone()),
             app.library.update(library::Msg::Open).map(Message::Library),
@@ -83,6 +84,17 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
 const SIDEBAR_CONTROL_WIDTH: u32 = 44;
 const WINDOW_SIZE: Size = Size::new(1080., 740.);
 
+fn load_devices(discover: impl FnOnce() -> Vec<OutputDevice> + Send + 'static) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(discover)
+                .await
+                .unwrap_or_else(|_| vec![OutputDevice::System])
+        },
+        Message::DevicesLoaded,
+    )
+}
+
 enum Transport {
     Idle,
     Opening { playback: Playback, playing: bool },
@@ -102,7 +114,7 @@ impl QueueItem {
         match self {
             Self::Direct(Source::File(path)) => Some(path),
             Self::Indexed(track) => Some(&track.path),
-            Self::Direct(Source::StereoCheck | Source::YouTube(_)) => None,
+            Self::Direct(Source::StereoCheck | Source::YouTube(_) | Source::Imported(_)) => None,
         }
     }
     fn saved(&self) -> SavedTrack {
@@ -110,6 +122,7 @@ impl QueueItem {
             Self::Indexed(t) => SavedTrack::File(t.clone()),
             Self::Direct(Source::StereoCheck) => SavedTrack::StereoCheck,
             Self::Direct(Source::YouTube(t)) => SavedTrack::YouTube((**t).clone()),
+            Self::Direct(Source::Imported(t)) => SavedTrack::Imported(t.track.clone()),
             Self::Direct(Source::File(path)) => SavedTrack::File(Track {
                 path: path.clone(),
                 title: self.title().to_owned(),
@@ -122,6 +135,7 @@ impl QueueItem {
             SavedTrack::File(t) => Self::Indexed(t.clone()),
             SavedTrack::StereoCheck => Self::Direct(Source::StereoCheck),
             SavedTrack::YouTube(t) => Self::Direct(Source::YouTube(t.clone().into())),
+            SavedTrack::Imported(t) => Self::Direct(Source::Imported(t.clone().into())),
         }
     }
     fn into_source(self) -> Source {
@@ -192,6 +206,7 @@ struct App {
 
 #[derive(Debug, Clone)]
 enum Message {
+    DevicesLoaded(Vec<OutputDevice>),
     Lyrics(lyrics::Msg),
     ShowLyrics,
     Search(search::Msg),
@@ -483,6 +498,9 @@ impl App {
         self.artwork
             .sync(self.queue.current().map(|item| match item {
                 QueueItem::Direct(Source::YouTube(track)) => artwork::Request::YouTube(track),
+                QueueItem::Direct(Source::Imported(track)) => {
+                    artwork::Request::Imported(&track.track)
+                }
                 _ => artwork::Request::File(item.path()),
             }))
     }
@@ -762,7 +780,10 @@ impl App {
             }
             Message::Repeat => self.repeat = !self.repeat,
             Message::Shuffle => self.shuffle(),
-            Message::Artwork(path, details) => self.artwork.received(&path, details),
+            Message::Artwork(path, details) => {
+                self.artwork.received(&path, details);
+                self.publish_presence();
+            }
             Message::ShowPlaylists => return self.open_playlists(playlists::Mode::Browse),
             Message::SaveQueue => {
                 if !self.queue.entries().is_empty() {
@@ -909,6 +930,7 @@ impl App {
                     }
                 }
             }
+            Message::DevicesLoaded(devices) => self.devices = devices,
             Message::Device(device) => {
                 self.device = device;
                 if self.active().is_some() {
@@ -1055,6 +1077,11 @@ fn presence_snapshot(
         .or_else(|| item_artist(item).map(str::to_owned))
         .unwrap_or_default();
     let artwork = match item {
+        QueueItem::Direct(Source::Imported(track)) => details
+            .and_then(|details| details.artwork_url.as_ref())
+            .or(track.track.metadata.artwork_url.as_ref())
+            .filter(|url| url.starts_with("https://"))
+            .cloned(),
         QueueItem::Direct(Source::YouTube(track)) => track
             .thumbnail
             .clone()
@@ -1087,6 +1114,9 @@ fn item_artist(item: &QueueItem) -> Option<&str> {
     match item {
         QueueItem::Indexed(track) => Some(&track.artist),
         QueueItem::Direct(Source::YouTube(track)) => Some(&track.artist),
+        QueueItem::Direct(Source::Imported(track)) => {
+            track.track.metadata.artists.first().map(String::as_str)
+        }
         _ => None,
     }
 }
@@ -1099,6 +1129,7 @@ fn source_name(source: &Source) -> &str {
             .unwrap_or("Local audio"),
         Source::StereoCheck => "Stereo check",
         Source::YouTube(t) => &t.title,
+        Source::Imported(t) => &t.track.metadata.title,
     }
 }
 

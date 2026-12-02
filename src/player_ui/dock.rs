@@ -1,6 +1,6 @@
 use super::{App, Message, QueueItem, Screen, Transport, clock, material};
 use iced::{
-    Alignment, Border, color,
+    Alignment, Border,
     widget::{Space, image, scrollable, stack, tooltip},
 };
 use iced::{
@@ -327,18 +327,13 @@ impl App {
                 text("Output").size(14),
                 pick_list(self.devices.as_slice(), Some(&self.device), Message::Device)
                     .width(Length::FillPortion(2))
-                    .style(|theme, status| {
-                        let mut style = pick_list::default(theme, status);
-                        style.border.radius = material::RADIUS.into();
-                        style
-                    })
-                    .menu_style(|theme| {
-                        let mut style = iced::widget::overlay::menu::default(theme);
-                        style.border.radius = material::RADIUS.into();
-                        style
-                    }),
+                    .padding([8, 12])
+                    .style(material::select)
+                    .menu_style(material::select_menu),
                 text("Volume").size(14),
-                slider(0..=100, self.volume, Message::Volume).width(Length::FillPortion(1)),
+                slider(0..=100, self.volume, Message::Volume)
+                    .style(material::range)
+                    .width(Length::FillPortion(1)),
                 text(format!("{}%", self.volume)).size(13),
             ]
             .spacing(8)
@@ -380,19 +375,19 @@ impl App {
             ],
             text("Applies to floating controls and panels.")
                 .size(12)
-                .color(color!(0x70, 0x70, 0x70)),
-            slider(0..=100, value, Message::Opacity),
-            iced::widget::toggler(self.appearance.blur)
-                .label("Glass blur")
-                .on_toggle(Message::Blur),
+                .color(material::SECONDARY),
+            slider(0..=100, value, Message::Opacity).style(material::range),
+            material::toggle("Glass blur", self.appearance.blur, Message::Blur),
             Space::new().height(8),
             text("Discord").size(16).font(material::HEADING),
-            iced::widget::toggler(self.presence_enabled)
-                .label("Discord Rich Presence")
-                .on_toggle(Message::DiscordPresence),
+            material::toggle(
+                "Discord Rich Presence",
+                self.presence_enabled,
+                Message::DiscordPresence
+            ),
             text("Show your currently playing music on your Discord profile.")
                 .size(12)
-                .color(color!(0x70, 0x70, 0x70)),
+                .color(material::SECONDARY),
         ]
         .max_width(360)
         .spacing(12);
@@ -400,7 +395,7 @@ impl App {
             settings = settings.push(
                 text("Discord presence is not configured in this build.")
                     .size(12)
-                    .color(color!(0x70, 0x70, 0x70)),
+                    .color(material::SECONDARY),
             );
         }
         if let Some(error) = &self.appearance_error {
@@ -433,6 +428,9 @@ impl App {
             .or_else(|| match self.queue.current() {
                 Some(QueueItem::Indexed(t)) => Some(t.artist.as_str()),
                 Some(QueueItem::Direct(super::Source::YouTube(t))) => Some(t.artist.as_str()),
+                Some(QueueItem::Direct(super::Source::Imported(t))) => {
+                    t.track.metadata.artists.first().map(String::as_str)
+                }
                 _ => None,
             })
     }
@@ -604,15 +602,7 @@ impl App {
         let level = vertical_slider(0..=100, self.volume, Message::Volume)
             .height(136)
             .width(24)
-            .style(|theme, status| {
-                let mut style = slider::default(theme, status).with_circular_handle(5.);
-                style.rail.width = 3.;
-                style.rail.backgrounds = (
-                    Color::WHITE.into(),
-                    Color::from_rgba(1., 1., 1., 0.19).into(),
-                );
-                style
-            });
+            .style(material::volume);
         let popup = material::floating(
             self.appearance,
             column![
@@ -706,22 +696,7 @@ impl App {
             .height(18)
             .step(0.05_f32)
             .on_release(Message::Seek)
-            .style(|theme, status| {
-                let mut s = slider::default(theme, status).with_circular_handle(
-                    if matches!(status, slider::Status::Active) {
-                        3.0
-                    } else {
-                        4.0
-                    },
-                );
-                s.rail.width = 2.;
-                s.rail.backgrounds = (
-                    Color::WHITE.into(),
-                    Color::from_rgba(1., 1., 1., 0.19).into(),
-                );
-                s.handle.background = Color::WHITE.into();
-                s
-            })
+            .style(material::timeline)
             .into()
         } else {
             container(horizontal_rule(2))

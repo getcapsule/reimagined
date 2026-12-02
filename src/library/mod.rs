@@ -44,7 +44,7 @@ pub struct Library {
     file: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Hash)]
 pub struct Album {
     pub title: String,
     pub artist: String,
@@ -221,6 +221,11 @@ impl Library {
                 })
             })?
             .collect::<Result<_, _>>()?)
+    }
+
+    pub fn album_cover_path(&self, album: &Album) -> Result<Option<PathBuf>, LibraryError> {
+        let db = Connection::open(&self.file)?;
+        db.query_row("SELECT path FROM tracks WHERE album=?1 AND album_artist=?2 AND scope=?3 ORDER BY coalesce(disc,1),track IS NULL,track,title COLLATE NOCASE,path LIMIT 1", params![album.title,album.artist,album.scope], |row| path::decode(row.get(0)?)).optional().map_err(Into::into)
     }
 }
 

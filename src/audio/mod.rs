@@ -1,7 +1,9 @@
 mod convert;
 mod decode;
 mod http;
+mod imported;
 mod output;
+mod readahead;
 mod sequence;
 mod source;
 #[cfg(test)]
@@ -9,6 +11,7 @@ mod tests;
 
 use convert::Converter;
 use decode::Reader;
+pub use imported::ImportedSource;
 use output::Output;
 pub use output::OutputDevice;
 use sequence::{Block, Sequence, Sources};

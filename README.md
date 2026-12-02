@@ -37,11 +37,12 @@ install -Dm644 capsule.png "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/5
 install -Dm644 capsule.desktop "${XDG_DATA_HOME:-$HOME/.local/share}/applications/capsule.desktop"
 ```
 
-1. Browse **Discover** for songs from YouTube Music, or use **Ctrl+K** to search YouTube and your local library.
+1. Browse **Discover** for songs from YouTube Music, or use **Ctrl+K** to search YouTube Music songs and your local library.
 2. Use **Open files** to play individual files, or choose your music folder in **Library**.
 3. Use the playlist-add button beside a track to find an existing playlist or create one without leaving your current screen. Right-click tracks for queue and playlist actions. Double-click a playlist track to play it.
-4. Open **Settings** to adjust glass opacity and background blur. The sidebar and queue can be shown or hidden from their buttons.
-5. Open **Lyrics** beside the volume and queue controls. Choose Automatic, LRCLIB, NetEase, or KuGou; timed lyrics follow playback, with animated word highlighting when exact timestamps are available. Other songs retain line highlighting or plain lyrics. Lyrics requests run only while this panel is open.
+4. In **Playlists**, choose **Import playlist**, paste a public Apple Music, Spotify, or SoundCloud link, preview the tracks and warnings, then save it. Imported songs retain their source metadata and resolve to matching YouTube Music recordings when played. Private playlists and YouTube Music playlist imports are not supported yet.
+5. Open **Settings** to adjust glass opacity and background blur. The sidebar and queue can be shown or hidden from their buttons.
+6. Open **Lyrics** beside the volume and queue controls. Choose Automatic, LRCLIB, NetEase, or KuGou; timed lyrics follow playback, with animated word highlighting when exact timestamps are available. Other songs retain line highlighting or plain lyrics. Lyrics requests run only while this panel is open.
 
 Internet access is required for online discovery and playback. Capsule sets up yt-dlp and a JavaScript runtime when needed.
 
@@ -54,6 +55,7 @@ Internet access is required for online discovery and playback. Capsule sets up y
 | `src/audio/` | Symphonia/libopus decoding, Rubato resampling, and buffered playback through ringbuf and CPAL. |
 | `src/providers/` | YouTube metadata, discovery, and stream resolution through the yt-dlp 1.4.6 crate. |
 | `src/library/` | Local file indexing, metadata, and saved playlists in SQLite. |
+| `src/imports/` | Public playlist metadata from Apple Music, Spotify, and SoundCloud, with pagination, cancellation, and partial-import warnings. |
 | `crates/capsule-lyrics/` | Renderer-independent lyrics engine with LRCLIB, NetEase, KuGou, custom JSON sources, and a bounded SQLite cache. Exported as `capsule::lyrics`; see its [integration guide](crates/capsule-lyrics/README.md). |
 | `src/queue.rs` | Playback order, queue navigation, and shuffle. |
 | `src/player_ui/` | Iced views, iced_glass surfaces, artwork, search, and desktop window controls. |
@@ -72,7 +74,7 @@ YouTube audio streams directly into the playback pipeline without saving the aud
 ## Key Highlights
 
 - Local playback for MP3, FLAC, WAV, Vorbis, AAC, and Opus.
-- Music-only YouTube Music discovery, in-app YouTube search, and direct streaming.
+- Music-only YouTube Music discovery and search, with direct streaming.
 - Saved playlists, queue management, shuffle, repeat, seeking, and volume control.
 - Ctrl+K search and commands, track context menus, and double-click playlist playback.
 - Cover-tinted glass, adjustable opacity and blur, a collapsible sidebar, a toggleable queue, and loading skeletons.

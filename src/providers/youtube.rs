@@ -145,6 +145,13 @@ fn binary() -> Result<PathBuf, Error> {
     Ok(tools_dir()?.join(name))
 }
 impl Youtube {
+    pub async fn search_music(&self, query: &str, limit: usize) -> Result<Vec<Track>, Error> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let songs = music::search(self, query, limit).await?;
+        music::metadata(songs).await
+    }
     async fn prepare(&self) -> Result<(), Error> {
         let _guard = self.install.lock().await;
         let path = binary()?;

@@ -1,4 +1,4 @@
-use super::AudioError;
+use super::{AudioError, ImportedSource};
 use crate::providers::youtube::{self, Streams, Track, VideoId};
 use std::{
     fs::File,
@@ -21,6 +21,7 @@ pub enum Source {
     File(PathBuf),
     StereoCheck,
     YouTube(YouTubeSource),
+    Imported(ImportedSource),
 }
 
 #[derive(Debug, Clone)]
@@ -46,10 +47,10 @@ impl std::ops::Deref for YouTubeSource {
 impl AudioSource for Source {
     fn open_media(&self) -> Result<Box<dyn MediaSource>, AudioError> {
         match self {
-            Self::YouTube(track) => Ok(Box::new(super::http::HttpAudio::open(
-                &track.id,
-                Arc::clone(&track.cache),
-            )?)),
+            Self::YouTube(track) => Ok(Box::new(super::readahead::ReadAhead::new(Box::new(
+                super::http::HttpAudio::open(&track.id, Arc::clone(&track.cache))?,
+            ))?)),
+            Self::Imported(track) => track.open_media(),
             Self::File(path) => Ok(Box::new(File::open(path)?)),
             Self::StereoCheck => Ok(Box::new(Cursor::new(
                 &include_bytes!("../../assets/stereo-check.wav")[..],
@@ -61,7 +62,7 @@ impl AudioSource for Source {
         match self {
             Self::File(path) => path.extension()?.to_str(),
             Self::StereoCheck => Some("wav"),
-            Self::YouTube(_) => None,
+            Self::YouTube(_) | Self::Imported(_) => None,
         }
     }
 }

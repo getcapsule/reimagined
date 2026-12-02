@@ -1,6 +1,35 @@
 use super::*;
 use std::{thread, time::Instant};
 
+#[tokio::test]
+async fn device_discovery_is_deferred_until_after_the_boot_task_is_returned() -> anyhow::Result<()>
+{
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let called = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&called);
+    let task = load_devices(move || {
+        flag.store(true, Ordering::SeqCst);
+        vec![
+            OutputDevice::System,
+            OutputDevice::Named("Fixture output".into()),
+        ]
+    });
+    assert!(!called.load(Ordering::SeqCst));
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    drive(&mut app, task).await;
+    assert!(called.load(Ordering::SeqCst));
+    assert_eq!(app.devices.len(), 2);
+    Ok(())
+}
+
 #[test]
 fn playlist_picker_keeps_browsing_and_ignores_results_from_a_closed_picker() -> anyhow::Result<()> {
     use capsule::library::playlists::Store;
@@ -1130,6 +1159,52 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
 }
 
 #[test]
+fn presence_snapshot_includes_imported_track_artwork() {
+    use capsule::imports::model::{ImportedTrack, Metadata, Origin, Platform};
+    for platform in [
+        Platform::Spotify,
+        Platform::AppleMusic,
+        Platform::Soundcloud,
+    ] {
+        let url = "https://i.scdn.co/image/album-cover";
+        let track = ImportedTrack {
+            origin: Origin {
+                platform,
+                external_id: "song".into(),
+                url: None,
+            },
+            metadata: Metadata {
+                title: "Loving Machine".into(),
+                artists: vec!["TV Girl".into()],
+                album: Some("Who Really Cares".into()),
+                duration_ms: Some(227000),
+                artwork_url: Some(url.into()),
+                isrc: None,
+                explicit: None,
+            },
+        };
+        let item = QueueItem::Direct(Source::Imported(track.into()));
+        let now = presence_snapshot(&item, None, Some(true), Duration::ZERO, None).unwrap();
+        assert_eq!(now.track.artwork.as_deref(), Some(url));
+        assert_eq!(now.track.title, "Loving Machine");
+        assert_eq!(now.track.artist, "TV Girl");
+        let mut saved = item.saved();
+        let SavedTrack::Imported(track) = &mut saved else {
+            unreachable!()
+        };
+        track.metadata.artwork_url = None;
+        let item = QueueItem::from_saved(&saved);
+        let details = artwork::Details {
+            artwork_url: Some(url.into()),
+            ..Default::default()
+        };
+        let now =
+            presence_snapshot(&item, Some(&details), Some(false), Duration::ZERO, None).unwrap();
+        assert_eq!(now.track.artwork.as_deref(), Some(url));
+    }
+}
+
+#[test]
 fn presence_snapshot_prefers_metadata_and_youtube_artwork() {
     let track = capsule::providers::youtube::Track {
         id: "V_Ydoe4Q-Gg".to_owned().try_into().expect("video id"),
@@ -1175,6 +1250,7 @@ fn presence_snapshot_keeps_local_files_off_the_network() {
     let item = QueueItem::Direct(Source::File(PathBuf::from("track.flac")));
     let details = artwork::Details {
         title: Some("Local song".into()),
+        artwork_url: Some("file:///private/cover.png".into()),
         ..Default::default()
     };
     let now = presence_snapshot(

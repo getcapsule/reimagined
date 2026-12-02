@@ -299,22 +299,8 @@ impl Pane {
         .width(140)
         .text_size(12)
         .padding([7, 10])
-        .style(|theme, status| {
-            let mut style = pick_list::default(theme, status);
-            style.background = material::glaze(0.07, 0.025);
-            style.border = iced::Border {
-                radius: 12.into(),
-                width: 1.,
-                color: iced::Color::from_rgba(1., 1., 1., 0.10),
-            };
-            style.text_color = material::SECONDARY;
-            style
-        })
-        .menu_style(|theme| {
-            let mut style = iced::widget::overlay::menu::default(theme);
-            style.border.radius = 12.into();
-            style
-        });
+        .style(material::select)
+        .menu_style(material::select_menu);
         let mut tools = row![
             text("Lyrics").size(14).color(material::SECONDARY),
             horizontal(),
@@ -588,6 +574,24 @@ impl super::App {
         let details = self.artwork.details.as_ref();
         let (key, title, artist, duration) = match item {
             QueueItem::Direct(Source::StereoCheck) => return None,
+            QueueItem::Direct(Source::Imported(source)) => {
+                let track = &source.track;
+                return Some(Track {
+                    key: TrackKey::new(format!(
+                        "{}:{}",
+                        track.origin.platform.as_str(),
+                        track.origin.external_id
+                    )),
+                    title: track.metadata.title.clone(),
+                    artist: track.metadata.artists.join(" & "),
+                    album: track.metadata.album.clone(),
+                    duration_ms: self
+                        .info
+                        .and_then(|info| info.duration)
+                        .map(milliseconds)
+                        .or(track.metadata.duration_ms),
+                });
+            }
             QueueItem::Direct(Source::YouTube(track)) => {
                 let (title, artist) = online_metadata(&track.title, &track.artist);
                 (

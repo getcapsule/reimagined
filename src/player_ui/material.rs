@@ -1,5 +1,7 @@
+mod controls;
 #[path = "material/rim.rs"]
 mod rim;
+pub(super) use controls::{range, select, select_menu, switch, timeline, volume};
 
 use iced::{Border, Color, Element, Font, Length, Padding, Theme, widget::container};
 
@@ -28,49 +30,17 @@ pub(super) fn glaze(top: f32, bottom: f32) -> iced::Background {
         .into()
 }
 pub(super) fn raised_button(
-    _: &Theme,
+    theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    use iced::widget::button::Status;
-    let hover = matches!(status, Status::Hovered | Status::Pressed);
-    iced::widget::button::Style {
-        background: Some(glaze(
-            if hover { 0.19 } else { 0.12 },
-            if hover { 0.10 } else { 0.055 },
-        )),
-        text_color: if status == Status::Disabled {
-            SECONDARY
-        } else {
-            TEXT
-        },
-        border: Border {
-            radius: RADIUS.into(),
-            width: 1.,
-            color: Color::from_rgba(1., 1., 1., if hover { 0.24 } else { 0.18 }),
-        },
-        shadow: iced::Shadow {
-            color: Color::from_rgba(0., 0., 0., 0.25),
-            offset: iced::Vector::new(0., 2.),
-            blur_radius: 8.,
-        },
-        ..Default::default()
-    }
+    controls::glass_button(theme, status)
 }
-
 pub(super) fn secondary_button(
     theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    let mut style = raised_button(theme, status);
-    if status != iced::widget::button::Status::Hovered {
-        style.background = Some(glaze(0.065, 0.025));
-        style.border.color.a = 0.12;
-        style.text_color = SECONDARY;
-        style.shadow.color.a = 0.12;
-    }
-    style
+    controls::glass_button(theme, status)
 }
-
 pub(super) const TYPE: Font = Font::with_name("Manrope");
 pub(super) const HEADING: Font = Font {
     weight: iced::font::Weight::Semibold,
@@ -147,25 +117,42 @@ impl Appearance {
 }
 
 pub(super) fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Button<'a, M> {
-    iced::widget::button(content).style(primary_button)
+    iced::widget::button(content)
+        .style(secondary_button)
+        .padding([7, 14])
+}
+
+pub(super) fn toggle<'a, M: 'a>(
+    label: &'a str,
+    value: bool,
+    on_toggle: impl Fn(bool) -> M + 'a,
+) -> Element<'a, M> {
+    iced::widget::row![
+        iced::widget::text(label).size(13).color(TEXT),
+        iced::widget::space::horizontal(),
+        iced::widget::toggler(value)
+            .size(24)
+            .style(switch)
+            .on_toggle(on_toggle)
+    ]
+    .spacing(12)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
 }
 
 pub(super) fn primary_button(
     theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    let mut style = iced::widget::button::primary(theme, status);
-    style.border.radius = RADIUS.into();
-    style
+    controls::prominent(theme, status)
 }
 
 pub(super) fn text_button(
     theme: &Theme,
     status: iced::widget::button::Status,
 ) -> iced::widget::button::Style {
-    let mut style = iced::widget::button::text(theme, status);
-    style.border.radius = RADIUS.into();
-    style
+    controls::quiet_button(theme, status)
 }
 
 pub(super) fn menu_item(
@@ -189,18 +176,14 @@ pub(super) fn menu_item(
 }
 
 pub(super) fn tooltip(theme: &Theme) -> container::Style {
-    let mut style = container::rounded_box(theme);
-    style.border.radius = RADIUS.into();
-    style
+    controls::hint(theme)
 }
 
 pub(super) fn input(
     theme: &Theme,
     status: iced::widget::text_input::Status,
 ) -> iced::widget::text_input::Style {
-    let mut style = iced::widget::text_input::default(theme, status);
-    style.border.radius = RADIUS.into();
-    style
+    controls::field(theme, status)
 }
 
 pub(super) fn panel<'a, M: 'a>(
@@ -322,7 +305,7 @@ pub(super) fn search_field(
     theme: &Theme,
     status: iced::widget::text_input::Status,
 ) -> iced::widget::text_input::Style {
-    let mut style = iced::widget::text_input::default(theme, status);
+    let mut style = controls::field(theme, status);
     style.background = Color::TRANSPARENT.into();
     style.border = Border::default();
     style

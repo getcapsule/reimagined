@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+mod import;
 
 #[derive(Default)]
 pub(super) enum Mode {
@@ -35,6 +36,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn import_preview_saves_every_occurrence_and_keeps_preview_on_duplicate_name()
+    -> anyhow::Result<()> {
+        use capsule::imports::{
+            ImportedCollection,
+            model::{ImportedTrack, Metadata, Origin, Platform},
+            urls::ContentKind,
+        };
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let track = ImportedTrack {
+            origin: Origin {
+                platform: Platform::Spotify,
+                external_id: "original-song".into(),
+                url: None,
+            },
+            metadata: Metadata {
+                title: "Somewhere, Tonight".into(),
+                artists: vec!["Evening Echoes".into()],
+                album: Some("Night Drive".into()),
+                duration_ms: Some(200000),
+                artwork_url: None,
+                isrc: None,
+                explicit: None,
+            },
+        };
+        let mut pane = Pane::default();
+        let _ = pane.update(Msg::Listed(Ok((store.clone(), Vec::new()))));
+        let _ = pane.update(Msg::Import(import::Msg::Open));
+        pane.importer.name = "Night drive".into();
+        pane.importer.preview = Some(Arc::new(ImportedCollection {
+            source_url: "https://open.spotify.com/playlist/mix".into(),
+            provider: Platform::Spotify,
+            kind: ContentKind::Playlist,
+            title: "Night drive".into(),
+            artwork_url: None,
+            tracks: vec![track.clone(), track],
+            warnings: Vec::new(),
+        }));
+        let task = pane.update(Msg::Import(import::Msg::Save));
+        drive(&mut pane, task).await;
+        assert_eq!(pane.contents().unwrap().entries.len(), 2);
+        assert!(!pane.importer.open);
+        assert!(matches!(
+            pane.contents().unwrap().entries[0].track,
+            SavedTrack::Imported(_)
+        ));
+        let _ = pane.update(Msg::Import(import::Msg::Open));
+        let task = pane.update(Msg::Import(import::Msg::Save));
+        drive(&mut pane, task).await;
+        assert!(pane.importer.open && pane.importer.preview.is_some() && !pane.error.is_empty());
+        assert_eq!(store.list()?.len(), 1);
+        if let Some(path) = std::env::var_os("CAPSULE_UI_PREVIEW") {
+            use iced_runtime::{
+                UserInterface,
+                core::{mouse, renderer::Headless},
+            };
+            let mut app = crate::player_ui::App::new(
+                iced::Theme::Dark,
+                capsule::audio::Player::new()?,
+                std::iter::empty(),
+                vec![capsule::audio::OutputDevice::System],
+            );
+            let _ = pane.update(Msg::Import(import::Msg::Close));
+            let task = pane.update(Msg::List);
+            drive(&mut pane, task).await;
+            app.playlists = pane;
+            app.screen = crate::player_ui::Screen::Playlists;
+            match std::env::var("CAPSULE_UI_PREVIEW_SCREEN").as_deref() {
+                Ok("settings") => app.screen = crate::player_ui::Screen::Settings,
+                Ok("audio") => app.screen = crate::player_ui::Screen::Audio,
+                _ => {}
+            }
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .map_err(|_| anyhow::anyhow!("Font system unavailable"))?
+                .load_font(std::borrow::Cow::Borrowed(include_bytes!(
+                    "../../assets/fonts/Manrope.ttf"
+                )));
+            let mut renderer = iced::Renderer::new(
+                super::super::material::TYPE,
+                iced::Pixels(13.),
+                Some("tiny-skia"),
+            )
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No preview renderer"))?;
+            let mut ui = UserInterface::build(
+                app.view(),
+                app.window_size,
+                Default::default(),
+                &mut renderer,
+            );
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut iced_runtime::core::clipboard::Null,
+                &mut Vec::new(),
+            );
+            ui.draw(
+                &mut renderer,
+                &app.theme,
+                &iced::advanced::renderer::Style {
+                    text_color: super::super::material::TEXT,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            let size = iced::Size::new(app.window_size.width as u32, app.window_size.height as u32);
+            let pixels = renderer.screenshot(size, 1., iced::Color::BLACK);
+            drop(ui);
+            ::image::RgbaImage::from_raw(size.width, size.height, pixels)
+                .ok_or_else(|| anyhow::anyhow!("Invalid preview pixels"))?
+                .save(path)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -96,6 +216,8 @@ mod tests {
 
 #[derive(Debug, Clone)]
 pub(super) enum Msg {
+    Import(import::Msg),
+    New,
     Listed(Result<(Store, Vec<Playlist>), String>),
     List,
     Retry,
@@ -126,6 +248,8 @@ pub(super) struct Pane {
     filter: String,
     error: String,
     busy: bool,
+    importer: import::Pane,
+    creating: bool,
 }
 
 impl Pane {
@@ -178,6 +302,25 @@ impl Pane {
 
     pub(super) fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::New => self.creating = !self.creating,
+            Msg::Import(import::Msg::Save)
+                if !self.busy && self.importer.open && matches!(self.mode, Mode::Browse) =>
+            {
+                if let Some(preview) = &self.importer.preview {
+                    let tracks = preview
+                        .tracks
+                        .iter()
+                        .cloned()
+                        .map(SavedTrack::Imported)
+                        .collect::<Vec<_>>();
+                    let name = self.importer.name.clone();
+                    self.importer.saving = true;
+                    return self.load(move |db| db.create(&name, &tracks));
+                }
+            }
+            Msg::Import(import::Msg::Save) => {}
+            Msg::Import(_) if self.busy => {}
+            Msg::Import(msg) => return self.importer.update(msg).map(Msg::Import),
             Msg::Listed(result) => {
                 self.busy = false;
                 match result {
@@ -189,6 +332,10 @@ impl Pane {
                 }
             }
             Msg::Loaded(result) => {
+                let importing = std::mem::take(&mut self.importer.saving);
+                if importing && result.is_ok() {
+                    self.importer.open = false;
+                }
                 self.busy = false;
                 match result {
                     Ok(contents) => {
@@ -202,36 +349,58 @@ impl Pane {
                         let jobs: HashMap<_, _> = contents
                             .entries
                             .iter()
+                            .take(80)
                             .filter_map(|entry| match &entry.track {
-                                SavedTrack::File(track) => {
-                                    Some((super::artwork::Key::File(track.path.clone()), None))
-                                }
+                                SavedTrack::File(track) => Some((
+                                    super::artwork::Key::File(track.path.clone()),
+                                    (None, None),
+                                )),
                                 SavedTrack::YouTube(track) => Some((
                                     super::artwork::Key::YouTube(track.id.clone()),
-                                    track.thumbnail.clone(),
+                                    (track.thumbnail.clone(), None),
                                 )),
                                 SavedTrack::StereoCheck => None,
+                                SavedTrack::Imported(track) => Some((
+                                    super::artwork::Key::Remote(format!(
+                                        "{}:{}",
+                                        track.origin.platform.as_str(),
+                                        track.origin.external_id
+                                    )),
+                                    (track.metadata.artwork_url.clone(), Some(track.clone())),
+                                )),
                             })
                             .collect();
                         let keys: HashSet<_> = jobs.keys().collect();
                         self.covers.retain(|key, _| keys.contains(key));
                         let slots = Arc::new(tokio::sync::Semaphore::new(4));
+                        let cancel = capsule::imports::Cancellation::default();
                         let tasks = jobs
                             .into_iter()
                             .filter(|(key, _)| !self.covers.contains_key(key))
-                            .map(|(key, url)| {
+                            .map(|(key, (url, imported))| {
                                 let contents = contents.clone();
                                 let slots = slots.clone();
+                                let cancel = cancel.clone();
                                 Task::perform(
                                     async move {
                                         let job_key = key.clone();
                                         let cover = match slots.acquire_owned().await {
                                             Ok(_permit) => {
+                                                let url = match imported {
+                                                    Some(track) => {
+                                                        capsule::imports::artwork_url(
+                                                            &track, &cancel,
+                                                        )
+                                                        .await
+                                                    }
+                                                    None => Ok(url),
+                                                };
                                                 tokio::task::spawn_blocking(move || match job_key {
                                                     super::artwork::Key::File(path) => {
                                                         Ok(super::artwork::cover(&path, 64))
                                                     }
-                                                    super::artwork::Key::YouTube(_) => url
+                                                    super::artwork::Key::YouTube(_)
+                                                    | super::artwork::Key::Remote(_) => url?
                                                         .as_deref()
                                                         .map(|url| {
                                                             super::artwork::remote_cover(url, 64)
@@ -306,6 +475,15 @@ impl Pane {
     }
 
     pub(super) fn view<'a>(&'a self, fallback: &'a Handle) -> Element<'a, Msg> {
+        if self.importer.open && matches!(self.mode, Mode::Browse) {
+            return column![
+                text(&self.error).size(13),
+                self.importer.view().map(Msg::Import)
+            ]
+            .spacing(10)
+            .height(Length::Fill)
+            .into();
+        }
         let ready = !self.busy;
         let mut col = column![].spacing(9);
         if !self.error.is_empty() {
@@ -320,7 +498,28 @@ impl Pane {
                 )
                 .push(
                     row![
-                        text(&contents.playlist.name).size(22),
+                        iced::widget::container(
+                            super::dock::icon!("playlists").width(30).height(30)
+                        )
+                        .center(72)
+                        .style(|_| iced::widget::container::Style {
+                            background: Some(super::material::glaze(0.14, 0.04)),
+                            border: iced::Border {
+                                radius: 12.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                        column![
+                            text(&contents.playlist.name)
+                                .size(28)
+                                .font(super::material::HEADING),
+                            text(format!("{} tracks", contents.entries.len()))
+                                .size(13)
+                                .color(super::material::SECONDARY)
+                        ]
+                        .spacing(7),
+                        horizontal_space(),
                         super::dock::control(
                             super::dock::icon!("play"),
                             "Play playlist",
@@ -333,7 +532,10 @@ impl Pane {
                     .spacing(10),
                 );
             if contents.entries.is_empty() {
-                col = col.push(text("Add tracks from an album in your library."));
+                col = col.push(
+                    text("Add songs from search or your library.")
+                        .color(super::material::SECONDARY),
+                );
             }
             let mut rows = column![].spacing(6);
             for (i, entry) in contents.entries.iter().enumerate() {
@@ -342,9 +544,12 @@ impl Pane {
                     SavedTrack::File(t) => t.artist.as_str(),
                     SavedTrack::YouTube(t) => t.artist.as_str(),
                     SavedTrack::StereoCheck => "",
+                    SavedTrack::Imported(track) => {
+                        track.metadata.artists.first().map_or("", String::as_str)
+                    }
                 };
                 if !artist.is_empty() {
-                    label = label.push(text(artist).size(13));
+                    label = label.push(text(artist).size(13).color(super::material::SECONDARY));
                 }
                 let key = match &entry.track {
                     SavedTrack::File(track) => Some(super::artwork::Key::File(track.path.clone())),
@@ -352,8 +557,16 @@ impl Pane {
                         Some(super::artwork::Key::YouTube(track.id.clone()))
                     }
                     SavedTrack::StereoCheck => None,
+                    SavedTrack::Imported(track) => Some(super::artwork::Key::Remote(format!(
+                        "{}:{}",
+                        track.origin.platform.as_str(),
+                        track.origin.external_id
+                    ))),
                 };
-                let slot = key.as_ref().map(|key| self.covers.get(key));
+                let slot = key
+                    .as_ref()
+                    .filter(|_| i < 80)
+                    .map(|key| self.covers.get(key));
                 let cover: Element<'_, Msg> = match slot {
                     Some(None) => super::skeleton::block(36., 36.),
                     loaded => iced::widget::image(
@@ -407,32 +620,89 @@ impl Pane {
                     "Create and add"
                 }
                 Mode::Browse => {
-                    col = col.push(text("Playlists").size(23).font(super::material::HEADING));
+                    col = col
+                        .push(
+                            row![
+                                text("Playlists").size(23).font(super::material::HEADING),
+                                horizontal_space(),
+                                super::material::button("New playlist")
+                                    .style(super::material::secondary_button)
+                                    .on_press(Msg::New),
+                                super::material::button("Import playlist")
+                                    .style(super::material::primary_button)
+                                    .on_press(Msg::Import(import::Msg::Open))
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .push(
+                            text(format!("{} saved playlists", self.lists.len()))
+                                .size(13)
+                                .color(super::material::SECONDARY),
+                        );
                     "Create playlist"
                 }
             };
             let create = (!self.name.trim().is_empty()).then_some(Msg::Create);
-            col = col.push(
-                row![
-                    text_input("Playlist name", &self.name)
-                        .style(super::material::input)
-                        .on_input(Msg::Name)
-                        .on_submit_maybe(create.clone()),
-                    super::material::button(action).on_press_maybe(create)
-                ]
-                .spacing(8),
-            );
+            if self.creating || !matches!(self.mode, Mode::Browse) {
+                col = col.push(
+                    row![
+                        text_input("Playlist name", &self.name)
+                            .style(super::material::input)
+                            .on_input(Msg::Name)
+                            .on_submit_maybe(create.clone()),
+                        super::material::button(action)
+                            .style(super::material::secondary_button)
+                            .on_press_maybe(create)
+                    ]
+                    .spacing(8),
+                );
+            }
             if !matches!(self.mode, Mode::SaveQueue(_)) {
                 if self.lists.is_empty() {
-                    col = col.push(text("No saved playlists."));
+                    col = col.push(
+                        text("Create a playlist or bring one from another music service.")
+                            .size(14)
+                            .color(super::material::SECONDARY),
+                    );
                 }
                 let mut lists = column![].spacing(4);
                 for playlist in &self.lists {
                     lists = lists.push(
-                        super::material::button(row![text(&playlist.name), horizontal_space()])
-                            .style(super::dock::soft_button)
-                            .width(Length::Fill)
-                            .on_press(Msg::Select(playlist.id)),
+                        super::material::button(
+                            row![
+                                iced::widget::container(
+                                    super::dock::icon!("playlists").width(26).height(26)
+                                )
+                                .center(56)
+                                .style(|_| {
+                                    iced::widget::container::Style {
+                                        background: Some(super::material::glaze(0.14, 0.04)),
+                                        border: iced::Border {
+                                            radius: 10.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                                column![
+                                    text(&playlist.name)
+                                        .size(16)
+                                        .color(super::material::TEXT)
+                                        .font(super::material::HEADING),
+                                    text("Playlist").size(12).color(super::material::SECONDARY)
+                                ]
+                                .spacing(5),
+                                horizontal_space(),
+                                super::dock::icon!("chevron-right")
+                            ]
+                            .spacing(16)
+                            .align_y(Alignment::Center),
+                        )
+                        .style(super::material::text_button)
+                        .padding([10, 12])
+                        .width(Length::Fill)
+                        .on_press(Msg::Select(playlist.id)),
                     );
                 }
                 col = col.push(scrollable(
@@ -440,7 +710,11 @@ impl Pane {
                 ));
             }
         }
-        col.into()
+        iced::widget::container(col)
+            .padding([16, 20])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     pub(super) fn picker_view(

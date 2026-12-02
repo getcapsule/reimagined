@@ -389,6 +389,28 @@ mod tests {
     }
 
     #[test]
+    fn resolved_artwork_republishes_the_same_song_while_playing_or_paused() {
+        for mut track in [
+            song(Duration::from_secs(10)),
+            paused(Duration::from_secs(10)),
+        ] {
+            let now = Instant::now();
+            let mut session = Session::new(Fake::default(), true, now);
+            session.publish(Some(track.clone()));
+            session.service(now, SystemTime::now());
+            let cover = "https://i.scdn.co/image/album-cover";
+            track.track.artwork = Some(cover.into());
+            session.publish(Some(track));
+            session.service(now + Duration::from_secs(1), SystemTime::now());
+            assert_eq!(session.transport.activities.len(), 2);
+            assert_eq!(
+                session.transport.activities[1]["assets"]["large_image"],
+                cover
+            );
+        }
+    }
+
+    #[test]
     fn connects_automatically_and_publishes_the_current_track_once() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);

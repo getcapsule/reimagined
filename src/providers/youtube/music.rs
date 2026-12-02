@@ -111,7 +111,7 @@ pub(super) async fn metadata(songs: Vec<CatalogSong>) -> Result<Vec<Track>, Erro
         .build()?;
     let slots = Arc::new(tokio::sync::Semaphore::new(6));
     let mut jobs = tokio::task::JoinSet::new();
-    for song in songs {
+    for (index, song) in songs.into_iter().enumerate() {
         let client = client.clone();
         let slots = slots.clone();
         jobs.spawn(async move {
@@ -119,7 +119,9 @@ pub(super) async fn metadata(songs: Vec<CatalogSong>) -> Result<Vec<Track>, Erro
                 .acquire_owned()
                 .await
                 .map_err(|e| Error::Unavailable(e.to_string()))?;
-            song_metadata(&client, song).await
+            song_metadata(&client, song)
+                .await
+                .map(|track| (index, track))
         });
     }
     let mut tracks = Vec::new();
@@ -138,7 +140,8 @@ pub(super) async fn metadata(songs: Vec<CatalogSong>) -> Result<Vec<Track>, Erro
             )
         }));
     }
-    Ok(tracks)
+    tracks.sort_by_key(|(index, _)| *index);
+    Ok(tracks.into_iter().map(|(_, track)| track).collect())
 }
 
 #[cfg(test)]

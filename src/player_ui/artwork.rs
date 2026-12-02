@@ -24,16 +24,19 @@ pub(super) struct Details {
     pub album: Option<String>,
     pub duration: Option<std::time::Duration>,
     pub art: Option<Sleeve>,
+    pub artwork_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Key {
     File(PathBuf),
     YouTube(capsule::providers::youtube::VideoId),
+    Remote(String),
 }
 pub(super) enum Request<'a> {
     File(Option<&'a Path>),
     YouTube(&'a capsule::providers::youtube::Track),
+    Imported(&'a capsule::imports::ImportedTrack),
 }
 #[derive(Default)]
 pub(super) struct Artwork {
@@ -50,6 +53,11 @@ impl Artwork {
         let key = match &request {
             Some(Request::File(Some(path))) => Some(Key::File(path.to_path_buf())),
             Some(Request::YouTube(track)) => Some(Key::YouTube(track.id.clone())),
+            Some(Request::Imported(track)) => Some(Key::Remote(format!(
+                "{}:{}",
+                track.origin.platform.as_str(),
+                track.origin.external_id
+            ))),
             _ => None,
         };
         if self.key != key {
@@ -67,11 +75,43 @@ impl Artwork {
             Some(Request::YouTube(t)) => Some(t.clone()),
             _ => None,
         };
+        let mut imported = match request {
+            Some(Request::Imported(track)) => Some(track.clone()),
+            _ => None,
+        };
         self.pending = true;
         Task::perform(
             async move {
+                if let Some(track) = imported.as_mut() {
+                    match capsule::imports::artwork_url(
+                        track,
+                        &capsule::imports::Cancellation::default(),
+                    )
+                    .await
+                    {
+                        Ok(url) => track.metadata.artwork_url = url,
+                        Err(error) => return (key, Err(error)),
+                    }
+                }
                 let job_key = key.clone();
                 let result = tokio::task::spawn_blocking(move || -> Result<Details, String> {
+                    if let Some(track) = imported {
+                        let metadata = track.metadata;
+                        let art = metadata
+                            .artwork_url
+                            .as_deref()
+                            .map(|url| remote_cover(url, 512))
+                            .transpose()?
+                            .flatten();
+                        return Ok(Details {
+                            title: Some(metadata.title),
+                            artist: Some(metadata.artists.join(" & ")),
+                            album: metadata.album,
+                            duration: metadata.duration_ms.map(std::time::Duration::from_millis),
+                            art: art.map(|cover| Sleeve { cover }),
+                            artwork_url: metadata.artwork_url,
+                        });
+                    }
                     if let Some(track) = remote {
                         let art = youtube_cover(&track, 512)?;
                         Ok(Details {
@@ -80,6 +120,7 @@ impl Artwork {
                             album: None,
                             duration: track.duration,
                             art: art.map(|cover| Sleeve { cover }),
+                            artwork_url: track.thumbnail,
                         })
                     } else if let Key::File(path) = job_key {
                         Ok(read(&path))

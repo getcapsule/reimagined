@@ -135,13 +135,15 @@ impl Pane {
             async move {
                 match scope {
                     Scope::YouTube => youtube
-                        .search(&query, 15)
+                        .search_music(&query, 15)
                         .await
                         .map(|tracks| {
                             Arc::from(
                                 tracks
                                     .into_iter()
-                                    .map(|t| (SavedTrack::YouTube(t), String::from("YouTube")))
+                                    .map(|t| {
+                                        (SavedTrack::YouTube(t), String::from("YouTube Music"))
+                                    })
                                     .collect::<Vec<_>>(),
                             )
                         })
@@ -196,14 +198,7 @@ impl Pane {
             .on_submit(Message::Search(Msg::Submit))
             .size(16)
             .padding([9, 3])
-            .style(|theme, status| {
-                let mut field = text_input::default(theme, status);
-                field.border = Border::default();
-                field.placeholder = Color::from_rgb8(165, 165, 173);
-                field.value = Color::WHITE;
-                field.background = Color::TRANSPARENT.into();
-                field
-            });
+            .style(material::search_field);
         let header = row![
             dock::icon!("search"),
             input,
@@ -214,7 +209,7 @@ impl Pane {
         .align_y(Alignment::Center)
         .spacing(9);
         let sources = row![
-            super::material::button("YouTube")
+            super::material::button("YouTube Music")
                 .style(if self.scope == Scope::YouTube {
                     dock::soft_button
                 } else {
@@ -229,7 +224,16 @@ impl Pane {
                 })
                 .on_press(Message::Search(Msg::Scope(Scope::Local)))
         ]
-        .spacing(5);
+        .spacing(3);
+        let sources = container(sources).padding(3).style(|_| container::Style {
+            background: Some(material::glaze(0.055, 0.02)),
+            border: Border {
+                radius: 22.into(),
+                width: 1.,
+                color: Color::from_rgba(1., 1., 1., 0.10),
+            },
+            ..Default::default()
+        });
         let mut page = column![header, sources, horizontal(1)].spacing(7);
         let mut rows = column![].spacing(2);
         let commands: Vec<_> = self.commands().collect();
@@ -253,6 +257,9 @@ impl Pane {
                     SavedTrack::File(t) => t.artist.as_str(),
                     SavedTrack::YouTube(t) => t.artist.as_str(),
                     SavedTrack::StereoCheck => "",
+                    SavedTrack::Imported(t) => {
+                        t.metadata.artists.first().map_or("", String::as_str)
+                    }
                 };
                 let label = [artist, album.as_str()]
                     .into_iter()

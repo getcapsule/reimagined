@@ -21,6 +21,7 @@ pub enum SavedTrack {
     File(Track),
     StereoCheck,
     YouTube(crate::providers::youtube::Track),
+    Imported(crate::imports::ImportedTrack),
 }
 
 impl SavedTrack {
@@ -29,6 +30,7 @@ impl SavedTrack {
             Self::File(t) => &t.title,
             Self::YouTube(t) => &t.title,
             Self::StereoCheck => "Stereo check",
+            Self::Imported(t) => &t.metadata.title,
         }
     }
 }
@@ -185,7 +187,10 @@ fn read(db: &Connection, id: PlaylistId) -> Result<Contents, LibraryError> {
         .prepare("SELECT id,path,title,artist,provider_track FROM entries WHERE playlist=? ORDER BY position")?
         .query_map([id.0], |r| {
             let track = if let Some(json)=r.get::<_,Option<String>>(4)? {
-                SavedTrack::YouTube(serde_json::from_str(&json).map_err(|err|rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,Box::new(err)))?)
+                let value: serde_json::Value = serde_json::from_str(&json).map_err(|err|rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,Box::new(err)))?;
+                if let Some(imported) = value.get("imported") {
+                    SavedTrack::Imported(serde_json::from_value(imported.clone()).map_err(|err|rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,Box::new(err)))?)
+                } else { SavedTrack::YouTube(serde_json::from_value(value).map_err(|err|rusqlite::Error::FromSqlConversionFailure(4,rusqlite::types::Type::Text,Box::new(err)))?) }
             } else {match r.get::<_, Option<Vec<u8>>>(1)? {
                 Some(bytes) => SavedTrack::File(Track {
                     path: path::decode(bytes)?,
@@ -222,11 +227,14 @@ fn append(tx: &Transaction<'_>, id: PlaylistId, tracks: &[SavedTrack]) -> Result
             ),
             SavedTrack::StereoCheck => (None, ""),
             SavedTrack::YouTube(t) => (None, t.artist.as_str()),
+            SavedTrack::Imported(_) => (None, ""),
         };
-        let remote = if let SavedTrack::YouTube(t) = track {
-            Some(serde_json::to_string(t)?)
-        } else {
-            None
+        let remote = match track {
+            SavedTrack::YouTube(t) => Some(serde_json::to_string(t)?),
+            SavedTrack::Imported(t) => {
+                Some(serde_json::to_string(&serde_json::json!({"imported":t}))?)
+            }
+            _ => None,
         };
         insert.execute(params![id.0, pos, file, track.title(), artist, remote])?;
     }
@@ -236,6 +244,36 @@ fn append(tx: &Transaction<'_>, id: PlaylistId, tracks: &[SavedTrack]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_metadata_reopens_with_order_duplicates_and_original_identity() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let first = crate::imports::model::fixture("external-a", "First");
+        let second = crate::imports::model::fixture("external-b", "Second");
+        let saved = [
+            SavedTrack::Imported(first.clone()),
+            SavedTrack::Imported(second.clone()),
+            SavedTrack::Imported(first.clone()),
+        ];
+        let store = Store::open(directory.path())?;
+        let created = store.create("Imported mix", &saved)?;
+        let reopened = Store::open(directory.path())?.contents(created.playlist.id)?;
+        assert_eq!(
+            reopened
+                .entries
+                .iter()
+                .map(|entry| entry.track.title())
+                .collect::<Vec<_>>(),
+            ["First", "Second", "First"]
+        );
+        assert!(
+            matches!(&reopened.entries[0].track,SavedTrack::Imported(track) if track == &first)
+        );
+        store.edit(created.playlist.id, Edit::Remove(reopened.entries[1].id))?;
+        assert_eq!(store.contents(created.playlist.id)?.entries.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn youtube_entries_survive_reopen_and_legacy_migration() -> anyhow::Result<()> {

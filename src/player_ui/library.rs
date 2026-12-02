@@ -29,6 +29,7 @@ pub(super) enum Msg {
     Play,
     TrackMenu(usize, iced::Point),
     SaveTrack(usize),
+    AlbumCover(u64, Album, Option<iced::widget::image::Handle>),
 }
 
 #[derive(Default)]
@@ -47,6 +48,7 @@ pub(super) struct Pane {
     tracks: Option<Arc<[Track]>>,
     selection_id: u64,
     notice: String,
+    covers: std::collections::HashMap<Album, Option<iced::widget::image::Handle>>,
 }
 
 pub(super) async fn background<T: Send + 'static>(
@@ -169,7 +171,41 @@ impl Pane {
                     return self.refresh();
                 }
                 match result {
-                    Ok(page) => self.results = Some(page),
+                    Ok(page) => {
+                        self.covers.clear();
+                        let Some(db) = self.db.clone() else {
+                            self.results = Some(page);
+                            return Task::none();
+                        };
+                        let slots = Arc::new(tokio::sync::Semaphore::new(4));
+                        let tasks = page
+                            .albums
+                            .iter()
+                            .map(|album| {
+                                let album = album.clone();
+                                let db = db.clone();
+                                let slots = Arc::clone(&slots);
+                                Task::perform(
+                                    async move {
+                                        let _permit = slots.acquire_owned().await.ok();
+                                        let query = album.clone();
+                                        let cover = background(move || {
+                                            Ok(db
+                                                .album_cover_path(&query)?
+                                                .and_then(|path| super::artwork::cover(&path, 96)))
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        (album, cover)
+                                    },
+                                    move |(album, cover)| Msg::AlbumCover(revision, album, cover),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        self.results = Some(page);
+                        return Task::batch(tasks);
+                    }
                     Err(error) => {
                         self.results = None;
                         self.notice = error;
@@ -189,6 +225,9 @@ impl Pane {
                     background(move || db.tracks(&album).map(Arc::from)),
                     move |r| Msg::Tracks(id, r),
                 );
+            }
+            Msg::AlbumCover(revision, album, cover) if revision == self.revision => {
+                self.covers.insert(album, cover);
             }
             Msg::Tracks(id, result) if id == self.selection_id => match result {
                 Ok(tracks) => {
@@ -359,14 +398,11 @@ impl Pane {
                     ]
                     .spacing(8),
                 );
-                if let (Some(folder), Some(page)) = (root, &self.results) {
+                if let Some(page) = &self.results {
                     content = content.push(
-                        text(format!(
-                            "{} tracks · {}",
-                            page.total_tracks,
-                            folder.display()
-                        ))
-                        .size(14),
+                        text(format!("{} tracks", page.total_tracks))
+                            .size(13)
+                            .color(material::SECONDARY),
                     );
                 }
             }
@@ -419,11 +455,41 @@ impl Pane {
                         .albums()
                         .iter()
                         .fold(column![].spacing(3), |list, album| {
+                            let cover: Element<'_, Msg> = match self.covers.get(album) {
+                                Some(Some(cover)) => {
+                                    image(cover).width(52).height(52).border_radius(9).into()
+                                }
+                                None => super::skeleton::block(52., 52.),
+                                Some(None) => container(super::dock::icon!("library"))
+                                    .center(52)
+                                    .style(|_| iced::widget::container::Style {
+                                        background: Some(material::glaze(0.10, 0.04)),
+                                        border: iced::Border {
+                                            radius: 9.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    })
+                                    .into(),
+                            };
                             list.push(
-                                super::material::button(column![
-                                    text(album.title.as_str()).size(15),
-                                    text(album.artist.as_str()).size(13)
-                                ])
+                                super::material::button(
+                                    row![
+                                        cover,
+                                        column![
+                                            text(album.title.as_str())
+                                                .size(15)
+                                                .color(material::TEXT),
+                                            text(album.artist.as_str())
+                                                .size(13)
+                                                .color(material::SECONDARY)
+                                        ]
+                                        .spacing(5)
+                                    ]
+                                    .spacing(14)
+                                    .align_y(Alignment::Center),
+                                )
+                                .padding([9, 10])
                                 .style(super::material::text_button)
                                 .width(Length::Fill)
                                 .on_press(Msg::Album(album.clone())),
@@ -482,6 +548,14 @@ mod tests {
         let task = pane.update(Msg::Opened(Ok(db)));
         runtime.block_on(drive(&mut pane, task));
         assert!(pane.backdrop().is_none());
+        assert!(pane.covers.get(&album).is_some_and(Option::is_some));
+        let revision = pane.revision;
+        let _ = pane.update(Msg::AlbumCover(
+            revision.wrapping_sub(1),
+            album.clone(),
+            None,
+        ));
+        assert!(pane.covers.get(&album).is_some_and(Option::is_some));
         let task = pane.update(Msg::Album(album.clone()));
         runtime.block_on(drive(&mut pane, task));
         assert!(pane.backdrop().is_some());
