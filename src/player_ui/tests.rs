@@ -1,6 +1,102 @@
 use super::*;
 use std::{thread, time::Instant};
 
+#[test]
+fn dock_popups_replace_each_other_instead_of_overlapping() -> anyhow::Result<()> {
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    for _ in 0..2 {
+        let _ = app.update(Message::ToggleQueue);
+        assert!(app.queue_is_open());
+        let _ = app.update(Message::ToggleVolume);
+        assert!(app.volume_is_open());
+        assert!(!app.queue_is_open());
+        let _ = app.update(Message::ToggleQueue);
+        assert!(app.queue_is_open());
+        assert!(!app.volume_is_open());
+        let _ = app.update(Message::ToggleQueue);
+        assert!(!app.queue_is_open());
+    }
+    Ok(())
+}
+
+#[test]
+fn playlist_scrollbar_stops_above_the_dock() -> anyhow::Result<()> {
+    use iced_runtime::{
+        UserInterface,
+        core::{
+            Rectangle, Vector,
+            renderer::Headless,
+            widget::{Id, Operation, operation::Scrollable},
+        },
+    };
+    #[derive(Default)]
+    struct Viewports(Vec<Rectangle>, bool);
+    impl Operation for Viewports {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+            self.1 |= text.contains("spotifycdn.com");
+        }
+        fn scrollable(
+            &mut self,
+            _: Option<&Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            _: Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if content.height > bounds.height {
+                self.0.push(bounds);
+            }
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let store = capsule::library::playlists::Store::open(dir.path())?;
+    let contents = store.create("Long playlist", &vec![SavedTrack::StereoCheck; 120])?;
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    let _ = app
+        .playlists
+        .update(playlists::Msg::Loaded(Ok(std::sync::Arc::new(contents))));
+    app.screen = Screen::Playlists;
+    app.artwork.error = Some(
+        "error sending request for url (https://image-cdn-fa.spotifycdn.com/image/cover)".into(),
+    );
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    for size in [WINDOW_SIZE, iced::Size::new(570., 700.)] {
+        app.window_size = size;
+        let mut ui = UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+        let mut viewports = Viewports::default();
+        ui.operate(&renderer, &mut viewports);
+        assert!(!viewports.1, "cover download errors stay out of the UI");
+        assert!(!viewports.0.is_empty(), "long playlist has a scrollbar");
+        assert!(
+            viewports
+                .0
+                .iter()
+                .all(|bounds| bounds.y + bounds.height <= size.height - 96.),
+            "scrollbar stays outside the dock area: {:?}",
+            viewports.0
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn device_discovery_is_deferred_until_after_the_boot_task_is_returned() -> anyhow::Result<()>
 {
@@ -1087,6 +1183,26 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
         for msg in messages {
             let _ = app.update(msg);
         }
+        let messages = click(
+            &app,
+            &mut renderer,
+            iced::Point::new(size.width - 28., size.height - 33.),
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|msg| matches!(msg, Message::ToggleQueue)),
+            "queue button remains usable while volume is open"
+        );
+        for msg in messages {
+            let _ = app.update(msg);
+        }
+        assert!(app.queue_is_open() && !app.volume_is_open());
+        let messages = click(&app, &mut renderer, iced::Point::new(x, size.height - 33.));
+        for msg in messages {
+            let _ = app.update(msg);
+        }
+        assert!(app.volume_is_open() && !app.queue_is_open());
         for (y, high) in [(size.height - 203., true), (size.height - 87., false)] {
             let messages = click(&app, &mut renderer, iced::Point::new(x, y));
             assert!(

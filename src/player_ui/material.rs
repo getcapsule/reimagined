@@ -122,6 +122,17 @@ pub(super) fn button<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::wid
         .padding([7, 14])
 }
 
+pub(super) fn scrollable<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+) -> iced::widget::Scrollable<'a, M> {
+    use iced::widget::scrollable::{Direction, Scrollbar};
+    iced::widget::scrollable(content)
+        .direction(Direction::Vertical(
+            Scrollbar::new().width(6).scroller_width(6).margin(2),
+        ))
+        .style(controls::scrollbar)
+}
+
 pub(super) fn toggle<'a, M: 'a>(
     label: &'a str,
     value: bool,

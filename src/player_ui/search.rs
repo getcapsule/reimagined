@@ -334,7 +334,8 @@ impl Pane {
             }
         }
         page = page.push(
-            container(scrollable(rows).id(LIST)).max_height((height * 0.55).clamp(95., 330.)),
+            container(material::scrollable(rows).id(LIST))
+                .max_height((height * 0.55).clamp(95., 330.)),
         );
         container(material::floating(appearance, page, 12, Fill, iced::Shrink))
             .width(Fill)

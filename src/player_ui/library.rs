@@ -3,7 +3,7 @@ use capsule::library::{Album, AlbumPage, Library, LibraryError, ScanStats, Track
 use iced::{
     Alignment, Element, Length, Task,
     widget::{
-        column, container, image, row, rule::horizontal as horizontal_rule, scrollable,
+        column, container, image, row, rule::horizontal as horizontal_rule,
         space::horizontal as horizontal_space, text, text_input,
     },
 };
@@ -358,8 +358,7 @@ impl Pane {
                             move |point| Msg::TrackMenu(i, point),
                         ))
                     });
-                content =
-                    content.push(scrollable(list.push(iced::widget::Space::new().height(96))));
+                content = content.push(material::scrollable(list));
             } else {
                 content = content.push(super::skeleton::rows(6, false));
             }
@@ -495,8 +494,7 @@ impl Pane {
                                 .on_press(Msg::Album(album.clone())),
                             )
                         });
-                    content =
-                        content.push(scrollable(list.push(iced::widget::Space::new().height(96))));
+                    content = content.push(material::scrollable(list));
                 }
             }
         }

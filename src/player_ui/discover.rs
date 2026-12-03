@@ -419,18 +419,17 @@ impl Pane {
                         )
                     }));
                 }
-                return scrollable(
+                return material::scrollable(
                     page.push(
                         text("For your next listen")
                             .size(18)
                             .font(material::HEADING),
                     )
-                    .push(scrollable(cards).width(width).direction(
+                    .push(material::scrollable(cards).width(width).direction(
                         scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()),
                     ))
                     .push(text("More to explore").size(18).font(material::HEADING))
                     .push(grid)
-                    .push(Space::new().height(96))
                     .padding(iced::Padding::default().left(5).right(18)),
                 )
                 .direction(scrollable::Direction::Vertical(
@@ -531,7 +530,7 @@ impl Pane {
             },
         );
         page = page.push(
-            scrollable(cards)
+            material::scrollable(cards)
                 .width(width)
                 .id(FEATURED_SCROLL)
                 .direction(scrollable::Direction::Horizontal(
@@ -587,7 +586,7 @@ impl Pane {
             pages = pages.push(grid);
         }
         page = page.push(
-            scrollable(pages)
+            material::scrollable(pages)
                 .width(width)
                 .id(SONG_SCROLL)
                 .direction(scrollable::Direction::Horizontal(
@@ -622,14 +621,11 @@ impl Pane {
             )
             .align_right(Fill),
         );
-        scrollable(
-            page.push(Space::new().height(96))
-                .padding(iced::Padding::default().left(5).right(18)),
-        )
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::hidden(),
-        ))
-        .into()
+        material::scrollable(page.padding(iced::Padding::default().left(5).right(18)))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
+            .into()
     }
 }
 

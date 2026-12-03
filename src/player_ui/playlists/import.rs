@@ -2,7 +2,7 @@ use crate::player_ui::{dock, material};
 use capsule::imports::{self, Cancellation, ImportedCollection};
 use iced::{
     Element, Length, Task,
-    widget::{column, row, scrollable, text, text_input},
+    widget::{column, row, text, text_input},
 };
 use std::sync::Arc;
 
@@ -184,7 +184,8 @@ impl Pane {
                 );
             }
             content = content.push(
-                scrollable(rows.push(iced::widget::Space::new().height(110))).height(Length::Fill),
+                material::scrollable(rows.push(iced::widget::Space::new().height(110)))
+                    .height(Length::Fill),
             );
         }
         content.into()

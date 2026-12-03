@@ -466,7 +466,7 @@ impl Pane {
         if let Some(credit) = credit {
             lines = lines.push(text(credit).size(12).color(material::SECONDARY));
         }
-        let lyrics = scrollable(
+        let lyrics = material::scrollable(
             container(lines)
                 .padding(
                     iced::Padding::default()
@@ -481,15 +481,7 @@ impl Pane {
         .height(Length::Fill)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new().width(3).scroller_width(3),
-        ))
-        .style(|theme, status| {
-            let mut style = scrollable::default(theme, status);
-            style.vertical_rail.background = None;
-            style.vertical_rail.border.width = 0.;
-            style.vertical_rail.scroller.background =
-                iced::Color::from_rgba(1., 1., 1., 0.15).into();
-            style
-        });
+        ));
         container(content.push(lyrics).height(Length::Fill))
             .padding(iced::Padding::default().top(24).left(inset).right(inset))
             .width(Length::Fill)

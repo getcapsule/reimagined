@@ -163,6 +163,12 @@ enum Screen {
     Lyrics,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockPopup {
+    Queue,
+    Volume,
+}
+
 struct App {
     search: search::Pane,
     youtube: std::sync::Arc<capsule::providers::youtube::Youtube>,
@@ -194,8 +200,7 @@ struct App {
     maximized: bool,
     window_size: Size,
     sidebar_expanded: bool,
-    queue_visible: bool,
-    volume_open: bool,
+    dock_popup: Option<DockPopup>,
     transport: Transport,
     info: Option<TrackInfo>,
     devices: Vec<OutputDevice>,
@@ -316,8 +321,7 @@ impl App {
             maximized: false,
             window_size: WINDOW_SIZE,
             sidebar_expanded: true,
-            queue_visible: false,
-            volume_open: false,
+            dock_popup: None,
             transport: Transport::Idle,
             info: None,
             device: OutputDevice::System,
@@ -593,7 +597,7 @@ impl App {
                 }
             }
             Message::Search(msg) => {
-                self.volume_open = false;
+                self.dock_popup = None;
                 return self.search_action(msg);
             }
             #[cfg(windows)]
@@ -606,17 +610,24 @@ impl App {
                     .map(Message::Maximized);
             }
             Message::ToggleSidebar => self.sidebar_expanded = !self.sidebar_expanded,
-            Message::ToggleQueue => self.queue_visible = !self.queue_is_open(),
-            Message::ToggleVolume => {
-                self.volume_open = !self.volume_open;
+            Message::ToggleQueue => {
+                self.dock_popup = (!self.queue_is_open()).then_some(DockPopup::Queue);
                 self.menu = None;
             }
-            Message::CloseVolume => self.volume_open = false,
+            Message::ToggleVolume => {
+                self.dock_popup = (!self.volume_is_open()).then_some(DockPopup::Volume);
+                self.menu = None;
+            }
+            Message::CloseVolume => {
+                if self.volume_is_open() {
+                    self.dock_popup = None;
+                }
+            }
             Message::CloseMenu => {
                 if self.playlist_picker.is_some() {
                     return self.update(Message::ClosePlaylistPicker);
                 }
-                self.volume_open = false;
+                self.dock_popup = None;
                 self.menu = None;
                 if self.search.open {
                     return iced::widget::operation::focus(search::INPUT);
@@ -946,7 +957,10 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let dismiss = if self.menu.is_some() || self.volume_open || self.playlist_picker.is_some() {
+        let dismiss = if self.menu.is_some()
+            || self.dock_popup.is_some()
+            || self.playlist_picker.is_some()
+        {
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -985,12 +999,17 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         use iced::widget::{Space, column, container, mouse_area, opaque, pin, stack, text};
         let mut layers = stack![self.shell()];
-        if self.volume_open {
+        if self.volume_is_open() {
             layers = layers
-                .push(opaque(
-                    mouse_area(Space::new().width(iced::Fill).height(iced::Fill))
-                        .on_press(Message::CloseVolume),
-                ))
+                .push(
+                    container(opaque(
+                        mouse_area(Space::new().width(iced::Fill).height(iced::Fill))
+                            .on_press(Message::CloseVolume),
+                    ))
+                    .width(iced::Fill)
+                    .height(iced::Fill)
+                    .padding(iced::Padding::default().bottom(dock::PLAYER_PILL_HEIGHT + 9.)),
+                )
                 .push(self.volume_popup());
         }
         if self.search.open {

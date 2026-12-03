@@ -1,7 +1,7 @@
-use super::{App, Message, QueueItem, Screen, Transport, clock, material};
+use super::{App, DockPopup, Message, QueueItem, Screen, Transport, clock, material};
 use iced::{
     Alignment, Border,
-    widget::{Space, image, scrollable, stack, tooltip},
+    widget::{Space, image, stack, tooltip},
 };
 use iced::{
     Color, Element, Length,
@@ -12,7 +12,7 @@ use iced::{
 };
 use std::time::Duration;
 
-const PLAYER_PILL_HEIGHT: f32 = 48.;
+pub(super) const PLAYER_PILL_HEIGHT: f32 = 48.;
 const QUEUE_WIDTH: f32 = 244.;
 
 /// Cover size and caption width for the now playing stage, kept proportional to
@@ -235,14 +235,12 @@ impl App {
             Screen::Discover => self
                 .discover
                 .view(self.content_width() - if compact { 68. } else { 80. }),
-            Screen::Player => container(self.listening_room())
-                .padding(iced::Padding::default().bottom(96))
-                .into(),
+            Screen::Player => self.listening_room(),
             Screen::Library => self.library.view(self.appearance).map(Message::Library),
             Screen::Playlists => self.playlists.view(&self.logo).map(Message::Playlists),
             Screen::Lyrics => self.lyrics.view(self.content_width()),
             Screen::Settings => self.settings(),
-            Screen::Audio => scrollable(
+            Screen::Audio => material::scrollable(
                 column![
                     text("Audio").size(23).font(super::material::HEADING),
                     self.audio_controls()
@@ -251,6 +249,12 @@ impl App {
             )
             .into(),
         };
+        let body = container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(
+                iced::Padding::default().bottom(if self.screen == Screen::Lyrics { 0 } else { 96 }),
+            );
         let body: Element<'_, Message> = if self.queue_is_open() {
             stack![
                 container(body).width(Length::Fill).height(Length::Fill),
@@ -263,7 +267,7 @@ impl App {
             ]
             .into()
         } else {
-            body
+            body.into()
         };
         let middle = row![
             container(sidebar).padding(iced::Padding::default().top(20).bottom(76)),
@@ -408,7 +412,11 @@ impl App {
     }
 
     pub(super) fn queue_is_open(&self) -> bool {
-        self.queue_visible
+        self.dock_popup == Some(DockPopup::Queue)
+    }
+
+    pub(super) fn volume_is_open(&self) -> bool {
+        self.dock_popup == Some(DockPopup::Volume)
     }
 
     fn track_title(&self) -> &str {
@@ -480,7 +488,7 @@ impl App {
             );
         }
         let (side, caption_width) =
-            now_playing_metrics(self.window_size, stage_width, self.queue_visible);
+            now_playing_metrics(self.window_size, stage_width, self.queue_is_open());
         let mut stage = column![]
             .spacing(18)
             .width(caption_width)
@@ -585,7 +593,7 @@ impl App {
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1),
-            container(scrollable(rows).height(Length::Shrink))
+            container(material::scrollable(rows).height(Length::Shrink))
                 .max_height((self.window_size.height - 240.).clamp(60., 300.)),
             row![
                 horizontal_space(),
@@ -652,15 +660,16 @@ impl App {
         if let Some(art) = cover {
             metadata = metadata.push(
                 image(&art.cover)
-                    .width(PLAYER_PILL_HEIGHT - 4.)
-                    .height(PLAYER_PILL_HEIGHT - 4.)
-                    .border_radius(material::RADIUS),
+                    .width(PLAYER_PILL_HEIGHT - 8.)
+                    .height(PLAYER_PILL_HEIGHT - 8.)
+                    .content_fit(iced::ContentFit::Cover)
+                    .border_radius(material::RADIUS - 4.),
             );
         }
         if cover.is_none() && !compact && self.artwork.loading() {
             metadata = metadata.push(super::skeleton::block(
-                PLAYER_PILL_HEIGHT - 4.,
-                PLAYER_PILL_HEIGHT - 4.,
+                PLAYER_PILL_HEIGHT - 8.,
+                PLAYER_PILL_HEIGHT - 8.,
             ));
         }
         let metadata = material::button(
@@ -670,7 +679,11 @@ impl App {
         .padding(0)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(material::text_button)
+        .style(|theme, status| {
+            let mut style = material::text_button(theme, status);
+            style.border = Border::default().rounded(material::RADIUS - 4.);
+            style
+        })
         .on_press_maybe(
             (item.is_some() && !self.playlists.busy() && self.screen != Screen::Player)
                 .then_some(Message::ShowPlayer),
@@ -773,7 +786,7 @@ impl App {
                 "Volume",
                 Some(Message::ToggleVolume),
                 false,
-                self.volume_open,
+                self.volume_is_open(),
             ),
             control(
                 icon!("queue"),
@@ -812,7 +825,7 @@ impl App {
             iced::widget::opaque(material::floating(
                 self.appearance,
                 metadata,
-                [2, 8],
+                [4, 4],
                 if compact { 106 } else { 220 },
                 PLAYER_PILL_HEIGHT,
             )),
@@ -828,9 +841,6 @@ impl App {
         .spacing(10)
         .align_y(Alignment::End);
         let mut dock = column![].spacing(6);
-        if let Some(error) = &self.artwork.error {
-            dock = dock.push(text(error).size(12).color(MUTED));
-        }
         if let Transport::Failed(error) = &self.transport {
             dock = dock.push(text(error).size(12).color(MUTED));
         }

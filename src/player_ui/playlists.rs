@@ -6,7 +6,7 @@ use capsule::library::{
 use iced::widget::image::Handle;
 use iced::{
     Alignment, Element, Length, Task,
-    widget::{column, row, scrollable, space::horizontal as horizontal_space, text, text_input},
+    widget::{column, row, space::horizontal as horizontal_space, text, text_input},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -36,6 +36,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn failed_cover_is_optional_and_does_not_replace_playlist_errors() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let contents = Arc::new(store.create("Evening", &[SavedTrack::StereoCheck])?);
+        let mut pane = Pane {
+            contents: Some(contents.clone()),
+            ..Default::default()
+        };
+        let key = super::super::artwork::Key::Remote("spotify:song".into());
+        for existing in ["", "Could not save playlist"] {
+            pane.error = existing.into();
+            let _ = pane.update(Msg::Cover(contents.clone(), key.clone(), Err("error sending request for url (https://image-cdn-fa.spotifycdn.com/image/cover)".into())));
+            assert_eq!(pane.error, existing);
+            assert!(matches!(pane.covers.get(&key), Some(None)));
+            assert_eq!(pane.contents().unwrap().entries.len(), 1);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -435,9 +455,8 @@ impl Pane {
                         Ok(cover) => {
                             self.covers.insert(key, cover);
                         }
-                        Err(error) => {
+                        Err(_) => {
                             self.covers.insert(key, None);
-                            self.error = error;
                         }
                     }
                 }
@@ -602,7 +621,7 @@ impl Pane {
                     rows.push(row)
                 };
             }
-            col = col.push(scrollable(rows.push(iced::widget::Space::new().height(96))));
+            col = col.push(super::material::scrollable(rows));
         } else if self.busy {
             col = col
                 .push(text("Playlists").size(23).font(super::material::HEADING))
@@ -705,9 +724,7 @@ impl Pane {
                         .on_press(Msg::Select(playlist.id)),
                     );
                 }
-                col = col.push(scrollable(
-                    lists.push(iced::widget::Space::new().height(96)),
-                ));
+                col = col.push(super::material::scrollable(lists));
             }
         }
         iced::widget::container(col)
@@ -802,7 +819,9 @@ impl Pane {
                         .color(material::SECONDARY),
                     );
                 }
-                page = page.push(scrollable(lists).height((size.height * 0.3).clamp(60., 240.)));
+                page = page.push(
+                    super::material::scrollable(lists).height((size.height * 0.3).clamp(60., 240.)),
+                );
                 let create = (ready && !self.name.trim().is_empty()).then(|| map(Msg::Create));
                 page = page.push(
                     row![

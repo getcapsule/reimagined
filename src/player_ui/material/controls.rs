@@ -1,7 +1,9 @@
 use super::{SECONDARY, TEXT, glaze};
 use iced::{
     Border, Color, Shadow, Theme, Vector,
-    widget::{button, container, overlay::menu, pick_list, slider, text_input, toggler},
+    widget::{
+        button, container, overlay::menu, pick_list, scrollable, slider, text_input, toggler,
+    },
 };
 
 const ROUND: f32 = 18.;
@@ -210,5 +212,65 @@ pub(in crate::player_ui) fn hint(_: &Theme) -> container::Style {
         border: border(0.20),
         shadow: shadow(false),
         ..Default::default()
+    }
+}
+
+pub(in crate::player_ui) fn scrollbar(
+    theme: &Theme,
+    status: scrollable::Status,
+) -> scrollable::Style {
+    let (
+        horizontal_hover,
+        vertical_hover,
+        horizontal_drag,
+        vertical_drag,
+        horizontal_disabled,
+        vertical_disabled,
+    ) = match status {
+        scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled: h,
+            is_vertical_scrollbar_disabled: v,
+        } => (false, false, false, false, h, v),
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered: h,
+            is_vertical_scrollbar_hovered: v,
+            is_horizontal_scrollbar_disabled: hd,
+            is_vertical_scrollbar_disabled: vd,
+        } => (h, v, false, false, hd, vd),
+        scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged: h,
+            is_vertical_scrollbar_dragged: v,
+            is_horizontal_scrollbar_disabled: hd,
+            is_vertical_scrollbar_disabled: vd,
+        } => (false, false, h, v, hd, vd),
+    };
+    let rail = |hover, drag, disabled| {
+        let (top, bottom, rim) = if disabled {
+            (0., 0., 0.)
+        } else if drag {
+            (0.62, 0.36, 0.38)
+        } else if hover {
+            (0.44, 0.22, 0.28)
+        } else {
+            (0.25, 0.12, 0.16)
+        };
+        scrollable::Rail {
+            background: (hover || drag).then(|| glaze(0.055, 0.025)),
+            border: Border::default().rounded(99),
+            scroller: scrollable::Scroller {
+                background: glaze(top, bottom),
+                border: Border {
+                    radius: 99.into(),
+                    width: 1.,
+                    color: Color::from_rgba(1., 1., 1., rim),
+                },
+            },
+        }
+    };
+    scrollable::Style {
+        vertical_rail: rail(vertical_hover, vertical_drag, vertical_disabled),
+        horizontal_rail: rail(horizontal_hover, horizontal_drag, horizontal_disabled),
+        gap: None,
+        ..scrollable::default(theme, status)
     }
 }
