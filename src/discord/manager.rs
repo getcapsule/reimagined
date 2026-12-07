@@ -1,7 +1,11 @@
-use super::activity::{NowPlaying, PlaybackState, activity};
-use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity::Activity};
+use super::activity::{NowPlaying, activity};
+use super::ipc::Client;
+use discord_rich_presence::activity::Activity;
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
@@ -14,10 +18,6 @@ const CONNECT_RETRY_MIN: Duration = Duration::from_secs(2);
 const CONNECT_RETRY_MAX: Duration = Duration::from_secs(60);
 const PROGRESS_THRESHOLD: Duration = Duration::from_millis(1_500);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
-// Discord animates the progress bar client-side, so a paused card is republished
-// often enough to keep the bar anchored at the frozen position. Its update budget
-// is five per twenty seconds, so four seconds is the fastest safe cadence.
-const PAUSED_REFRESH: Duration = Duration::from_secs(4);
 const IDLE_WAIT: Duration = Duration::from_secs(30 * 60);
 const MIN_WAIT: Duration = Duration::from_millis(100);
 
@@ -68,13 +68,13 @@ trait Transport {
 }
 
 struct DiscordClient {
-    client: DiscordIpcClient,
+    client: Client,
 }
 
 impl DiscordClient {
     fn new(id: &ApplicationId) -> Self {
         Self {
-            client: DiscordIpcClient::new(id.as_str()),
+            client: Client::new(id.as_str()),
         }
     }
 }
@@ -82,7 +82,7 @@ impl DiscordClient {
 impl Transport for DiscordClient {
     fn connect(&mut self) -> Result<(), DiscordError> {
         self.client.connect().map_err(|error| {
-            if matches!(error, discord_rich_presence::error::Error::IPCNotFound) {
+            if error.kind() == std::io::ErrorKind::NotFound {
                 DiscordError::Unavailable
             } else {
                 DiscordError::Connection(error.to_string())
@@ -92,18 +92,18 @@ impl Transport for DiscordClient {
 
     fn set(&mut self, activity: Activity<'static>) -> Result<(), DiscordError> {
         self.client
-            .set_activity(activity)
+            .update(Some(activity))
             .map_err(|error| DiscordError::Activity(error.to_string()))
     }
 
     fn clear(&mut self) -> Result<(), DiscordError> {
         self.client
-            .clear_activity()
+            .update(None)
             .map_err(|error| DiscordError::Activity(error.to_string()))
     }
 
     fn close(&mut self) {
-        let _ = self.client.close();
+        self.client.close();
     }
 }
 
@@ -149,6 +149,11 @@ impl<T: Transport> Session<T> {
             self.dirty = self.pending.is_some();
             return;
         }
+        self.pending = None;
+        self.disconnect();
+    }
+
+    fn disconnect(&mut self) {
         self.dirty = false;
         if self.connected {
             let _ = self.transport.clear();
@@ -159,15 +164,15 @@ impl<T: Transport> Session<T> {
 
     fn shutdown(&mut self) {
         self.enabled = false;
-        if self.connected {
-            let _ = self.transport.clear();
-            self.transport.close();
-            self.connected = false;
-        }
+        self.pending = None;
+        self.disconnect();
     }
 
     fn service(&mut self, clock: Instant, wall: SystemTime) -> Duration {
-        if !self.enabled {
+        if !self.enabled || self.pending.is_none() {
+            self.disconnect();
+            self.backoff = CONNECT_RETRY_MIN;
+            self.next_attempt = clock;
             return IDLE_WAIT;
         }
         if !self.connected {
@@ -182,7 +187,7 @@ impl<T: Transport> Session<T> {
             self.dirty = self.pending.is_some();
         }
         if self.pending.is_some()
-            && clock.saturating_duration_since(self.last_sent) >= self.refresh_interval()
+            && clock.saturating_duration_since(self.last_sent) >= REFRESH_INTERVAL
         {
             self.dirty = true;
         }
@@ -201,18 +206,11 @@ impl<T: Transport> Session<T> {
             self.last_sent = clock;
         }
         if self.pending.is_some() {
-            (self.last_sent + self.refresh_interval())
+            (self.last_sent + REFRESH_INTERVAL)
                 .saturating_duration_since(clock)
                 .max(MIN_WAIT)
         } else {
             IDLE_WAIT
-        }
-    }
-
-    fn refresh_interval(&self) -> Duration {
-        match self.pending.as_ref().map(|now| now.state.playing()) {
-            Some(false) => PAUSED_REFRESH,
-            _ => REFRESH_INTERVAL,
         }
     }
 
@@ -231,94 +229,127 @@ fn differs(previous: Option<&NowPlaying>, next: Option<&NowPlaying>) -> bool {
     if previous.track != next.track || previous.duration != next.duration {
         return true;
     }
-    match (previous.state, next.state) {
-        (PlaybackState::Paused { position: before }, PlaybackState::Paused { position: after }) => {
-            before != after
-        }
-        _ => {
-            previous.state.playing() != next.state.playing()
-                || previous.state.position().abs_diff(next.state.position()) >= PROGRESS_THRESHOLD
-        }
-    }
+    previous.state.position().abs_diff(next.state.position()) >= PROGRESS_THRESHOLD
 }
 
-enum Command {
-    Publish(Option<NowPlaying>),
-    Enable(bool),
-    Shutdown,
+#[derive(Default)]
+struct Desired {
+    enabled: bool,
+    now: Option<NowPlaying>,
+    shutdown: bool,
 }
 
+struct Worker {
+    desired: Arc<Mutex<Desired>>,
+    wake: SyncSender<()>,
+    thread: JoinHandle<()>,
+}
+
+#[derive(Default)]
 pub struct DiscordPresence {
-    commands: Option<Sender<Command>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<Worker>,
 }
 
 impl DiscordPresence {
     pub fn start(enabled: bool) -> Self {
-        let Some(id) = application_id() else {
-            return Self {
-                commands: None,
-                worker: None,
-            };
-        };
-        let (commands, inbox) = mpsc::channel();
-        let session = Session::new(DiscordClient::new(&id), enabled, Instant::now());
-        match thread::Builder::new()
-            .name("capsule-discord".into())
-            .spawn(move || worker(session, inbox))
-        {
-            Ok(worker) => Self {
-                commands: Some(commands),
-                worker: Some(worker),
-            },
-            Err(_) => Self {
-                commands: None,
-                worker: None,
-            },
+        let mut presence = Self::default();
+        if enabled {
+            presence.set_enabled(true);
         }
+        presence
     }
 
     pub fn active(&self) -> bool {
-        self.commands.is_some()
+        self.worker.is_some()
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        self.send(Command::Enable(enabled));
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if enabled
+            && self.worker.is_none()
+            && let Some(id) = application_id()
+        {
+            let desired = Arc::new(Mutex::new(Desired::default()));
+            let shared = desired.clone();
+            let (wake, inbox) = mpsc::sync_channel(1);
+            if let Ok(thread) =
+                thread::Builder::new()
+                    .name("capsule-discord".into())
+                    .spawn(move || {
+                        let client = DiscordClient::new(&id);
+                        worker(Session::new(client, false, Instant::now()), &shared, inbox);
+                    })
+            {
+                self.worker = Some(Worker {
+                    desired,
+                    wake,
+                    thread,
+                });
+            }
+        }
+        self.update(|desired| {
+            let changed = desired.enabled != enabled;
+            desired.enabled = enabled;
+            if !enabled {
+                desired.now = None;
+            }
+            changed
+        });
     }
 
     pub fn publish(&self, now: Option<NowPlaying>) {
-        self.send(Command::Publish(now));
+        self.update(|desired| {
+            let now = now.filter(|now| desired.enabled && now.state.playing());
+            if !differs(desired.now.as_ref(), now.as_ref()) {
+                return false;
+            }
+            desired.now = now;
+            true
+        });
     }
 
-    fn send(&self, command: Command) {
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
+    fn update(&self, update: impl FnOnce(&mut Desired) -> bool) {
+        if let Some(worker) = &self.worker
+            && let Ok(mut desired) = worker.desired.lock()
+            && update(&mut desired)
+        {
+            let _ = worker.wake.try_send(());
         }
     }
 }
 
 impl Drop for DiscordPresence {
     fn drop(&mut self) {
-        self.send(Command::Shutdown);
+        self.update(|desired| {
+            desired.shutdown = true;
+            true
+        });
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            drop(worker.wake);
+            let _ = worker.thread.join();
         }
     }
 }
 
-fn worker<T: Transport>(mut session: Session<T>, inbox: Receiver<Command>) {
+fn worker<T: Transport>(mut session: Session<T>, desired: &Mutex<Desired>, inbox: Receiver<()>) {
     loop {
-        let wait = session.service(Instant::now(), SystemTime::now());
-        match inbox.recv_timeout(wait) {
-            Ok(Command::Publish(next)) => session.publish(next),
-            Ok(Command::Enable(enabled)) => session.set_enabled(enabled, Instant::now()),
-            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                session.shutdown();
-                break;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
+        let Ok(state) = desired.lock() else { break };
+        if state.shutdown {
+            break;
+        }
+        let (enabled, now) = (state.enabled, state.now.clone());
+        drop(state);
+        let clock = Instant::now();
+        session.set_enabled(enabled, clock);
+        session.publish(now);
+        let wait = session.service(clock, SystemTime::now());
+        if matches!(
+            inbox.recv_timeout(wait),
+            Err(RecvTimeoutError::Disconnected)
+        ) {
+            break;
         }
     }
+    session.shutdown();
 }
 
 #[cfg(test)]
@@ -381,33 +412,22 @@ mod tests {
         }
     }
 
-    fn paused(position: Duration) -> NowPlaying {
-        NowPlaying {
-            state: PlaybackState::Paused { position },
-            ..song(position)
-        }
-    }
-
     #[test]
-    fn resolved_artwork_republishes_the_same_song_while_playing_or_paused() {
-        for mut track in [
-            song(Duration::from_secs(10)),
-            paused(Duration::from_secs(10)),
-        ] {
-            let now = Instant::now();
-            let mut session = Session::new(Fake::default(), true, now);
-            session.publish(Some(track.clone()));
-            session.service(now, SystemTime::now());
-            let cover = "https://i.scdn.co/image/album-cover";
-            track.track.artwork = Some(cover.into());
-            session.publish(Some(track));
-            session.service(now + Duration::from_secs(1), SystemTime::now());
-            assert_eq!(session.transport.activities.len(), 2);
-            assert_eq!(
-                session.transport.activities[1]["assets"]["large_image"],
-                cover
-            );
-        }
+    fn resolved_artwork_republishes_the_same_song() {
+        let mut track = song(Duration::from_secs(10));
+        let now = Instant::now();
+        let mut session = Session::new(Fake::default(), true, now);
+        session.publish(Some(track.clone()));
+        session.service(now, SystemTime::now());
+        let cover = "https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg";
+        track.track.artwork = Some(cover.into());
+        session.publish(Some(track));
+        session.service(now + Duration::from_secs(1), SystemTime::now());
+        assert_eq!(session.transport.activities.len(), 2);
+        assert_eq!(
+            session.transport.activities[1]["assets"]["large_image"],
+            cover
+        );
     }
 
     #[test]
@@ -440,76 +460,24 @@ mod tests {
     }
 
     #[test]
-    fn pausing_anchors_the_bar_at_the_position_and_resuming_restores_the_timer() {
+    fn pausing_clears_closes_and_stays_idle_until_playback_resumes() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
         session.publish(Some(song(Duration::from_secs(10))));
         session.service(now, SystemTime::now());
-        assert!(session.transport.activities[0].get("timestamps").is_some());
-        session.publish(Some(paused(Duration::from_secs(12))));
-        session.service(now + Duration::from_secs(1), SystemTime::now());
+        session.publish(None);
+        assert_eq!(
+            session.service(now + Duration::from_secs(1), SystemTime::now()),
+            IDLE_WAIT
+        );
+        assert_eq!(session.transport.clears, 1);
+        assert_eq!(session.transport.closes, 1);
+        session.service(now + Duration::from_secs(120), SystemTime::now());
+        assert_eq!(session.transport.connects, 1);
+        session.publish(Some(song(Duration::from_secs(10))));
+        session.service(now + Duration::from_secs(121), SystemTime::now());
+        assert_eq!(session.transport.connects, 2);
         assert_eq!(session.transport.activities.len(), 2);
-        let frozen = &session.transport.activities[1]["timestamps"];
-        let (start, end) = (
-            frozen["start"].as_i64().unwrap(),
-            frozen["end"].as_i64().unwrap(),
-        );
-        assert_eq!(
-            end - start,
-            200_000,
-            "the whole duration still bounds the bar"
-        );
-        assert_eq!(
-            session.transport.activities[1]["state"],
-            "Paused - Radiohead (0:12)"
-        );
-        session.publish(Some(song(Duration::from_secs(12))));
-        session.service(now + Duration::from_secs(2), SystemTime::now());
-        let resumed = &session.transport.activities[2]["timestamps"];
-        let start = resumed["start"].as_i64().unwrap();
-        let end = resumed["end"].as_i64().unwrap();
-        assert_eq!(end - start, 200_000);
-    }
-
-    #[test]
-    fn paused_presence_is_rerepublished_to_keep_the_bar_anchored() {
-        let now = Instant::now();
-        let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(paused(Duration::from_secs(30))));
-        session.service(now, SystemTime::now());
-        assert_eq!(session.transport.activities.len(), 1);
-        let wait = session.service(now + PAUSED_REFRESH, SystemTime::now());
-        assert_eq!(session.transport.activities.len(), 2);
-        assert_eq!(
-            session.transport.activities[1]["state"],
-            "Paused - Radiohead (0:30)"
-        );
-        assert!(
-            session.transport.activities[1]["timestamps"]["end"].is_i64(),
-            "a re-anchored card keeps its start/end pair"
-        );
-        assert_eq!(wait, PAUSED_REFRESH.max(MIN_WAIT));
-    }
-
-    #[test]
-    fn seeking_while_paused_republishes_the_frozen_position() {
-        let now = Instant::now();
-        let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(paused(Duration::from_secs(10))));
-        session.service(now, SystemTime::now());
-        session.publish(Some(paused(Duration::from_secs(75))));
-        session.service(now + Duration::from_secs(1), SystemTime::now());
-        assert_eq!(session.transport.activities.len(), 2);
-        assert_eq!(
-            session.transport.activities[1]["state"],
-            "Paused - Radiohead (1:15)"
-        );
-        let frozen = &session.transport.activities[1]["timestamps"];
-        let (start, end) = (
-            frozen["start"].as_i64().unwrap(),
-            frozen["end"].as_i64().unwrap(),
-        );
-        assert_eq!(end - start, 200_000);
     }
 
     #[test]
@@ -536,6 +504,7 @@ mod tests {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
         session.transport.fail_connect = true;
+        session.publish(Some(song(Duration::ZERO)));
         let mut clock = now;
         let mut waits = Vec::new();
         for _ in 0..7 {

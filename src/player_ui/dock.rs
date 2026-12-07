@@ -556,7 +556,7 @@ impl App {
                 self.presence_enabled,
                 Message::DiscordPresence
             ),
-            text("Show your currently playing music on your Discord profile.")
+            text("Show currently playing YouTube tracks on your Discord profile.")
                 .size(12)
                 .color(material::SECONDARY),
         ]

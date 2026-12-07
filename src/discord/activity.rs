@@ -8,11 +8,6 @@ const FALLBACK_ARTWORK: &str = "capsule";
 const MAX_TEXT: usize = 128;
 const MAX_URL: usize = 512;
 const YOUTUBE_THUMBNAILS: [&str; 2] = ["https://i.ytimg.com/vi/", "https://img.youtube.com/vi/"];
-const HIGH_RES_THUMBNAILS: [&str; 2] = ["maxresdefault.jpg", "hq720.jpg"];
-const DEFAULT_THUMBNAIL: &str = "mqdefault.jpg";
-const CROP_SERVICE: &str = "https://wsrv.nl/";
-const SQUARE_SIDE: u32 = 512;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackPresence {
     pub title: String,
@@ -102,47 +97,20 @@ fn clock(duration: Duration) -> String {
 
 fn artwork_url(source: Option<&str>) -> String {
     source
-        .and_then(square_artwork)
-        .unwrap_or_else(|| FALLBACK_ARTWORK.to_owned())
+        .filter(|url| url.len() <= MAX_URL)
+        .and_then(|url| {
+            YOUTUBE_THUMBNAILS
+                .iter()
+                .find_map(|prefix| url.strip_prefix(prefix))
+        })
+        .and_then(|path| path.split_once('/'))
+        .and_then(|(id, _)| crate::providers::youtube::VideoId::try_from(id.to_owned()).ok())
+        .map_or_else(
+            || FALLBACK_ARTWORK.to_owned(),
+            |id| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id.as_str()),
+        )
 }
 
-/// Discord letterboxes artwork in a square slot, so YouTube's 16:9 frames are
-/// center cropped instead of showing bars. The crop service caches the result.
-fn square_artwork(url: &str) -> Option<String> {
-    let url = url.trim();
-    if !remote_image(url) {
-        return None;
-    }
-    let Some((id, file)) = youtube_thumbnail(url) else {
-        return Some(url.to_owned());
-    };
-    let source = if HIGH_RES_THUMBNAILS.contains(&file) {
-        file
-    } else {
-        DEFAULT_THUMBNAIL
-    };
-    Some(format!(
-        "{CROP_SERVICE}?url=i.ytimg.com/vi/{id}/{source}&w={SQUARE_SIDE}&h={SQUARE_SIDE}&fit=cover&output=jpg"
-    ))
-}
-
-fn youtube_thumbnail(url: &str) -> Option<(&str, &str)> {
-    let rest = YOUTUBE_THUMBNAILS
-        .iter()
-        .find_map(|prefix| url.strip_prefix(prefix))?;
-    let (id, file) = rest.split_once('/')?;
-    let file = file.split('?').next().unwrap_or(file);
-    let valid = id.len() == 11
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-    valid.then_some((id, file))
-}
-
-/// Discord draws its own counting timer when the timestamps are missing, even
-/// while paused. Only a start/end pair replaces that counter with a progress
-/// bar, so a paused card keeps the pair anchored at the frozen position and the
-/// manager republishes it to put the bar back where it belongs.
 fn timestamps(now: &NowPlaying, at: SystemTime) -> Timestamps {
     let position = now.state.position();
     let start = unix_millis(at).saturating_sub(millis(position));
@@ -161,10 +129,6 @@ fn unix_millis(at: SystemTime) -> i64 {
 
 fn millis(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
-fn remote_image(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= MAX_URL
 }
 
 fn clip(value: &str, limit: usize, fallback: &str) -> String {
@@ -202,12 +166,6 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
-    fn cropped(source: &str) -> String {
-        format!(
-            "https://wsrv.nl/?url=i.ytimg.com/vi/V_Ydoe4Q-Gg/{source}&w=512&h=512&fit=cover&output=jpg"
-        )
-    }
-
     #[test]
     fn playing_activity_uses_listening_type_and_playback_progress() {
         let now = NowPlaying {
@@ -228,7 +186,7 @@ mod tests {
         assert_eq!(value["state"], json!("Radiohead"));
         assert_eq!(
             value["assets"]["large_image"],
-            json!(cropped("mqdefault.jpg"))
+            json!("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg")
         );
         assert_eq!(value["assets"]["large_text"], json!("In Rainbows"));
         assert_eq!(
@@ -427,68 +385,16 @@ mod tests {
     }
 
     #[test]
-    fn letterboxed_youtube_thumbnails_use_a_clean_square_crop_source() {
-        let mut song = track();
-        for letterboxed in [
+    fn artwork_stays_on_the_provider() {
+        assert_eq!(
+            artwork_url(Some(
+                "https://img.youtube.com/vi/V_Ydoe4Q-Gg/sddefault.jpg?sqp=abc"
+            )),
             "https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg",
-            "https://i.ytimg.com/vi/V_Ydoe4Q-Gg/sddefault.jpg?sqp=abc",
-            "https://img.youtube.com/vi/V_Ydoe4Q-Gg/default.jpg",
-        ] {
-            song.artwork = Some(letterboxed.into());
-            let value = encode(
-                &NowPlaying {
-                    track: song.clone(),
-                    state: PlaybackState::Playing {
-                        position: Duration::ZERO,
-                    },
-                    duration: None,
-                },
-                at(1),
-            );
-            assert_eq!(
-                value["assets"]["large_image"],
-                json!(cropped("mqdefault.jpg")),
-                "4:3 frames carry black bars, so crop a 16:9 frame instead"
-            );
-        }
-    }
-
-    #[test]
-    fn max_resolution_frames_keep_their_detail_when_cropped() {
-        let mut song = track();
-        for source in ["maxresdefault.jpg", "hq720.jpg"] {
-            song.artwork = Some(format!("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/{source}"));
-            let value = encode(
-                &NowPlaying {
-                    track: song.clone(),
-                    state: PlaybackState::Playing {
-                        position: Duration::ZERO,
-                    },
-                    duration: None,
-                },
-                at(1),
-            );
-            assert_eq!(value["assets"]["large_image"], json!(cropped(source)));
-        }
-    }
-
-    #[test]
-    fn square_artwork_passes_through_untouched() {
-        let mut song = track();
-        song.artwork = Some("https://lh3.googleusercontent.com/cover=w544-h544-l90-rj".into());
-        let value = encode(
-            &NowPlaying {
-                track: song,
-                state: PlaybackState::Playing {
-                    position: Duration::ZERO,
-                },
-                duration: None,
-            },
-            at(1),
         );
         assert_eq!(
-            value["assets"]["large_image"],
-            json!("https://lh3.googleusercontent.com/cover=w544-h544-l90-rj")
+            artwork_url(Some("https://other.example/cover.jpg")),
+            FALLBACK_ARTWORK,
         );
     }
 

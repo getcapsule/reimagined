@@ -1,4 +1,5 @@
 mod activity;
+mod ipc;
 mod manager;
 mod preference;
 

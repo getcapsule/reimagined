@@ -24,7 +24,6 @@ pub(super) struct Details {
     pub album: Option<String>,
     pub duration: Option<std::time::Duration>,
     pub art: Option<Sleeve>,
-    pub artwork_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -111,7 +110,6 @@ impl Artwork {
                             album: metadata.album,
                             duration: metadata.duration_ms.map(std::time::Duration::from_millis),
                             art: art.map(|cover| Sleeve { cover }),
-                            artwork_url: metadata.artwork_url,
                         });
                     }
                     if let Some(track) = remote {
@@ -122,7 +120,6 @@ impl Artwork {
                             album: None,
                             duration: track.duration,
                             art: art.map(|cover| Sleeve { cover }),
-                            artwork_url: track.thumbnail,
                         })
                     } else if let Key::File(path) = job_key {
                         Ok(read(&path))

@@ -21,7 +21,7 @@ image = { version = "0.24.9", default-features = false, features = ["jpeg", "png
 dirs = "6"
 lofty = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
 walkdir = "2"
 cpal = "0.16"
 iced = { git = "https://github.com/maxbergmark/iced", branch = "test/force_copy_src", features = ["wgpu", "tokio", "image", "svg"] }

@@ -1290,7 +1290,7 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
 }
 
 #[test]
-fn presence_snapshot_includes_imported_track_artwork() {
+fn presence_snapshot_excludes_imported_tracks() {
     use capsule::imports::model::{ImportedTrack, Metadata, Origin, Platform};
     for platform in [
         Platform::Spotify,
@@ -1315,28 +1315,12 @@ fn presence_snapshot_includes_imported_track_artwork() {
             },
         };
         let item = QueueItem::Direct(Source::Imported(track.into()));
-        let now = presence_snapshot(&item, None, Some(true), Duration::ZERO, None).unwrap();
-        assert_eq!(now.track.artwork.as_deref(), Some(url));
-        assert_eq!(now.track.title, "Loving Machine");
-        assert_eq!(now.track.artist, "TV Girl");
-        let mut saved = item.saved();
-        let SavedTrack::Imported(track) = &mut saved else {
-            unreachable!()
-        };
-        track.metadata.artwork_url = None;
-        let item = QueueItem::from_saved(&saved);
-        let details = artwork::Details {
-            artwork_url: Some(url.into()),
-            ..Default::default()
-        };
-        let now =
-            presence_snapshot(&item, Some(&details), Some(false), Duration::ZERO, None).unwrap();
-        assert_eq!(now.track.artwork.as_deref(), Some(url));
+        assert!(presence_snapshot(&item, Duration::ZERO, None).is_none());
     }
 }
 
 #[test]
-fn presence_snapshot_prefers_metadata_and_youtube_artwork() {
+fn presence_snapshot_uses_youtube_metadata_and_direct_artwork() {
     let track = capsule::providers::youtube::Track {
         id: "V_Ydoe4Q-Gg".to_owned().try_into().expect("video id"),
         title: "Video title".into(),
@@ -1345,23 +1329,15 @@ fn presence_snapshot_prefers_metadata_and_youtube_artwork() {
         duration: Some(Duration::from_secs(200)),
     };
     let item = QueueItem::Direct(Source::YouTube(track.into()));
-    let details = artwork::Details {
-        title: Some("Weird Fishes".into()),
-        artist: Some("Radiohead".into()),
-        album: Some("In Rainbows".into()),
-        ..Default::default()
-    };
     let now = presence_snapshot(
         &item,
-        Some(&details),
-        Some(true),
         Duration::from_secs(20),
         Some(Duration::from_secs(200)),
     )
     .expect("active presence");
-    assert_eq!(now.track.title, "Weird Fishes");
-    assert_eq!(now.track.artist, "Radiohead");
-    assert_eq!(now.track.album.as_deref(), Some("In Rainbows"));
+    assert_eq!(now.track.title, "Video title");
+    assert_eq!(now.track.artist, "Uploader");
+    assert_eq!(now.track.album.as_deref(), None);
     assert_eq!(
         now.track.artwork.as_deref(),
         Some("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg")
@@ -1373,33 +1349,12 @@ fn presence_snapshot_prefers_metadata_and_youtube_artwork() {
         }
     );
     assert_eq!(now.duration, Some(Duration::from_secs(200)));
-    assert!(presence_snapshot(&item, Some(&details), None, Duration::ZERO, None).is_none());
 }
 
 #[test]
-fn presence_snapshot_keeps_local_files_off_the_network() {
+fn presence_snapshot_excludes_local_tracks() {
     let item = QueueItem::Direct(Source::File(PathBuf::from("track.flac")));
-    let details = artwork::Details {
-        title: Some("Local song".into()),
-        artwork_url: Some("file:///private/cover.png".into()),
-        ..Default::default()
-    };
-    let now = presence_snapshot(
-        &item,
-        Some(&details),
-        Some(false),
-        Duration::from_secs(65),
-        Some(Duration::from_secs(200)),
-    )
-    .expect("active presence");
-    assert!(now.track.artwork.is_none(), "local paths are not URLs");
-    assert_eq!(now.track.title, "Local song");
-    assert_eq!(
-        now.state,
-        PlaybackState::Paused {
-            position: Duration::from_secs(65)
-        }
-    );
+    assert!(presence_snapshot(&item, Duration::ZERO, None).is_none());
 }
 
 #[test]

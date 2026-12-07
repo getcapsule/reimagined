@@ -685,20 +685,11 @@ impl App {
 
     fn now_playing(&self) -> Option<NowPlaying> {
         let item = self.queue.current()?;
-        let playing = match &self.transport {
-            Transport::Playing(_) => Some(true),
-            Transport::Paused(_) => Some(false),
-            Transport::Opening { playing, .. } => Some(*playing),
-            _ => None,
-        };
+        if !matches!(self.transport, Transport::Playing(_)) {
+            return None;
+        }
         let position = self.position();
-        presence_snapshot(
-            item,
-            self.artwork.details.as_ref(),
-            playing,
-            position,
-            self.track_duration(position),
-        )
+        presence_snapshot(item, position, self.track_duration(position))
     }
 
     fn set_appearance(&mut self, next: material::Appearance) -> Task<Message> {
@@ -1226,62 +1217,25 @@ fn clock(duration: Duration) -> String {
 
 fn presence_snapshot(
     item: &QueueItem,
-    details: Option<&artwork::Details>,
-    playing: Option<bool>,
     position: Duration,
     duration: Option<Duration>,
 ) -> Option<NowPlaying> {
-    let playing = playing?;
-    let title = details
-        .and_then(|details| details.title.clone())
-        .unwrap_or_else(|| item.title().to_owned());
-    let artist = details
-        .and_then(|details| details.artist.clone())
-        .or_else(|| item_artist(item).map(str::to_owned))
-        .unwrap_or_default();
-    let artwork = match item {
-        QueueItem::Direct(Source::Imported(track)) => details
-            .and_then(|details| details.artwork_url.as_ref())
-            .or(track.track.metadata.artwork_url.as_ref())
-            .filter(|url| url.starts_with("https://"))
-            .cloned(),
-        QueueItem::Direct(Source::YouTube(track)) => track
-            .thumbnail
-            .clone()
-            .filter(|url| url.starts_with("https://"))
-            .or_else(|| {
-                Some(format!(
-                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
-                    track.id.as_str()
-                ))
-            }),
-        _ => None,
+    let QueueItem::Direct(Source::YouTube(track)) = item else {
+        return None;
     };
     Some(NowPlaying {
         track: TrackPresence {
-            title,
-            artist,
-            album: details.and_then(|details| details.album.clone()),
-            artwork,
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: None,
+            artwork: Some(format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                track.id.as_str()
+            )),
         },
-        state: if playing {
-            PlaybackState::Playing { position }
-        } else {
-            PlaybackState::Paused { position }
-        },
+        state: PlaybackState::Playing { position },
         duration,
     })
-}
-
-fn item_artist(item: &QueueItem) -> Option<&str> {
-    match item {
-        QueueItem::Indexed(track) => Some(&track.artist),
-        QueueItem::Direct(Source::YouTube(track)) => Some(&track.artist),
-        QueueItem::Direct(Source::Imported(track)) => {
-            track.track.metadata.artists.first().map(String::as_str)
-        }
-        _ => None,
-    }
 }
 
 fn source_name(source: &Source) -> &str {

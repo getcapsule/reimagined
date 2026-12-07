@@ -7,15 +7,9 @@ const FILE: &str = "discord-presence";
 const DISABLED: &str = "disabled";
 const ENABLED: &str = "enabled";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Preference {
     pub enabled: bool,
-}
-
-impl Default for Preference {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
 }
 
 impl Preference {
@@ -27,7 +21,7 @@ impl Preference {
 
     pub fn read(dir: &Path) -> Self {
         match std::fs::read_to_string(dir.join(FILE)) {
-            Ok(value) if value.trim() == DISABLED => Self { enabled: false },
+            Ok(value) if value.trim() == ENABLED => Self { enabled: true },
             _ => Self::default(),
         }
     }
@@ -46,13 +40,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presence_defaults_to_enabled_and_remembers_the_toggle() -> std::io::Result<()> {
+    fn presence_defaults_to_disabled_and_remembers_the_toggle() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
-        assert_eq!(Preference::read(dir.path()), Preference { enabled: true });
+        assert_eq!(Preference::read(dir.path()), Preference { enabled: false });
         Preference { enabled: false }.save(dir.path())?;
         assert_eq!(Preference::read(dir.path()), Preference { enabled: false });
         std::fs::write(dir.path().join(FILE), "garbage")?;
-        assert_eq!(Preference::read(dir.path()), Preference { enabled: true });
+        assert_eq!(Preference::read(dir.path()), Preference { enabled: false });
         Preference { enabled: true }.save(dir.path())?;
         assert_eq!(Preference::read(dir.path()), Preference { enabled: true });
         Ok(())
