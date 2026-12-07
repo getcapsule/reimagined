@@ -6,7 +6,28 @@ pub(super) fn row<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     open: impl Fn(Point) -> M + 'a,
 ) -> Element<'a, M> {
-    stack![content.into(), Element::new(RightClick(open))].into()
+    stack![
+        content.into(),
+        Element::new(RightClick {
+            open,
+            highlight: false
+        })
+    ]
+    .into()
+}
+
+pub(super) fn track_row<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    open: impl Fn(Point) -> M + 'a,
+) -> Element<'a, M> {
+    stack![
+        content.into(),
+        Element::new(RightClick {
+            open,
+            highlight: true
+        })
+    ]
+    .into()
 }
 
 pub(super) struct PaletteBackdrop;
@@ -66,7 +87,10 @@ impl Widget<super::Message, Theme, Renderer> for PaletteBackdrop {
     }
 }
 
-struct RightClick<F>(F);
+struct RightClick<F> {
+    open: F,
+    highlight: bool,
+}
 
 impl<M, F: Fn(Point) -> M> Widget<M, Theme, Renderer> for RightClick<F> {
     fn size(&self) -> Size<Length> {
@@ -92,19 +116,35 @@ impl<M, F: Fn(Point) -> M> Widget<M, Theme, Renderer> for RightClick<F> {
         ) && let Some(position) = cursor.position_over(layout.bounds())
             && viewport.contains(position)
         {
-            shell.publish((self.0)(position));
+            shell.publish((self.open)(position));
             shell.capture_event();
         }
     }
     fn draw(
         &self,
         _: &Tree,
-        _: &mut Renderer,
+        renderer: &mut Renderer,
         _: &Theme,
         _: &renderer::Style,
-        _: Layout<'_>,
-        _: mouse::Cursor,
-        _: &Rectangle,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
     ) {
+        use iced::advanced::Renderer as _;
+        let bounds = layout.bounds();
+        if self.highlight
+            && cursor
+                .position_over(bounds)
+                .is_some_and(|point| viewport.contains(point))
+        {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: iced::Border::default().rounded(super::material::INNER_RADIUS),
+                    ..Default::default()
+                },
+                iced::Color::from_rgba(1., 1., 1., 0.055),
+            );
+        }
     }
 }

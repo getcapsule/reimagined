@@ -12,6 +12,50 @@ use std::sync::atomic::{self, AtomicU64};
 use std::sync::{self, Arc, RwLock};
 
 pub use crate::graphics::Text;
+pub(crate) use cryoglyph::Buffer as TextBuffer;
+
+pub(crate) fn fade_span_colors(
+    buffer: &TextBuffer,
+    opacity: f32,
+) -> Option<TextBuffer> {
+    use crate::graphics::text::cosmic_text::{Attrs, AttrsList, Color};
+
+    if opacity == 1.0
+        || !buffer.lines.iter().any(|line| {
+            let attrs = line.attrs_list();
+            attrs.defaults().color_opt.is_some()
+                || attrs.spans_iter().any(|(_, span)| span.color_opt.is_some())
+        })
+    {
+        return None;
+    }
+
+    fn fade(mut attrs: Attrs<'_>, opacity: f32) -> Attrs<'_> {
+        if let Some(color) = attrs.color_opt {
+            let (r, g, b, a) = color.as_rgba_tuple();
+            attrs.color_opt = Some(Color::rgba(
+                r,
+                g,
+                b,
+                (f32::from(a) * opacity).round() as u8,
+            ));
+        }
+        attrs
+    }
+
+    let mut buffer = buffer.clone();
+    for line in &mut buffer.lines {
+        let attrs = line.attrs_list();
+        let mut faded = AttrsList::new(&fade(attrs.defaults(), opacity));
+        for (range, span) in attrs.spans_iter() {
+            faded.add_span(range.clone(), &fade(span.as_attrs(), opacity));
+        }
+        line.set_attrs_list(faded);
+    }
+    let mut fonts = font_system().write().expect("Write font system");
+    buffer.shape_until_scroll(fonts.raw(), false);
+    Some(buffer)
+}
 
 const COLOR_MODE: cryoglyph::ColorMode = if color::GAMMA_CORRECTION {
     cryoglyph::ColorMode::Accurate

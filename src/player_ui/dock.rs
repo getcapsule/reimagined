@@ -1,4 +1,7 @@
-use super::{App, DockPopup, Message, QueueItem, Screen, Transport, clock, material};
+use super::{
+    App, DockPopup, Message, QueueItem, Screen, Transport, clock, material,
+    motion::{Control, visual},
+};
 use iced::{
     Alignment, Border,
     widget::{Space, image, stack, tooltip},
@@ -12,11 +15,13 @@ use iced::{
 };
 use std::time::Duration;
 
-pub(super) const PLAYER_PILL_HEIGHT: f32 = 48.;
+pub(super) const OUTER_MARGIN: f32 = 10.;
+pub(super) const SIDEBAR_WIDTH: f32 = 152.;
+const DOCK_HEIGHT: f32 = 72.;
+pub(super) const DOCK_INSET: f32 = DOCK_HEIGHT + OUTER_MARGIN;
 const QUEUE_WIDTH: f32 = 244.;
 
-/// Cover size and caption width for the now playing stage, kept proportional to
-/// the window and clear of the floating queue and the bottom controls.
+/// Artwork and caption sizes with room for the queue and dock.
 pub(super) fn now_playing_metrics(
     window: iced::Size,
     stage_width: f32,
@@ -60,6 +65,17 @@ pub(super) fn control<'a, M: Clone + 'a>(
     primary: bool,
     active: bool,
 ) -> Element<'a, M> {
+    control_face(glyph, label, msg, primary, active, None)
+}
+
+fn control_face<'a, M: Clone + 'a>(
+    glyph: iced::widget::Svg<'a>,
+    label: &'a str,
+    msg: Option<M>,
+    primary: bool,
+    active: bool,
+    motion_hover: Option<f32>,
+) -> Element<'a, M> {
     let size = if primary { 34 } else { 27 };
     let face = glyph.opacity(if msg.is_some() { 1. } else { 0.38_f32 });
     let b = super::material::button(
@@ -71,15 +87,22 @@ pub(super) fn control<'a, M: Clone + 'a>(
     .height(size)
     .padding(0)
     .on_press_maybe(msg)
-    .style(move |_, state| {
-        let hover = matches!(state, button::Status::Hovered | button::Status::Pressed);
-        let fill = if primary {
-            Some(material::glaze(
-                if hover { 0.27 } else { 0.21 },
-                if hover { 0.15 } else { 0.10 },
-            ))
-        } else if hover || active {
-            Some(material::glaze(if hover { 0.16 } else { 0.12 }, 0.05))
+    .style(move |theme, state| {
+        let hover = motion_hover.unwrap_or({
+            if matches!(state, button::Status::Hovered | button::Status::Pressed) {
+                1.
+            } else {
+                0.
+            }
+        });
+        let fill = if primary && !matches!(state, button::Status::Disabled) {
+            Some(material::selection(theme, 0.29 + hover * 0.09))
+        } else if primary {
+            Some(material::glaze(0.12, 0.05))
+        } else if active {
+            Some(material::selection(theme, 0.22 + hover * 0.09))
+        } else if hover > 0. {
+            Some(material::glaze(0.16 * hover, 0.05 * hover))
         } else {
             None
         };
@@ -95,7 +118,7 @@ pub(super) fn control<'a, M: Clone + 'a>(
             border: Border {
                 radius: 22.into(),
                 width: if primary { 1.0 } else { 0.0 },
-                color: Color::from_rgba(1., 1., 1., if hover { 0.30 } else { 0.21 }),
+                color: Color::from_rgba(1., 1., 1., 0.21 + 0.09 * hover),
             },
             shadow: if primary || active {
                 iced::Shadow {
@@ -116,110 +139,254 @@ pub(super) fn control<'a, M: Clone + 'a>(
 }
 
 impl App {
-    fn sidebar_width(&self) -> f32 {
-        if !self.sidebar_expanded {
-            52.
-        } else if self.window_size.width < 760. {
-            112.
+    fn rail_amount(&self) -> f32 {
+        if self.motion.rail.active() {
+            self.motion.rail.value().clamp(0., 1.)
+        } else if self.sidebar_expanded {
+            1.
         } else {
-            144.
+            0.
         }
     }
 
+    fn sidebar_width(&self) -> f32 {
+        let expanded = if self.window_size.width < 760. {
+            112.
+        } else {
+            SIDEBAR_WIDTH
+        };
+        52. + (expanded - 52.) * self.rail_amount()
+    }
+
+    fn transport_control<'a>(
+        &self,
+        index: u8,
+        glyph: iced::widget::Svg<'a>,
+        label: &'a str,
+        msg: Option<Message>,
+        primary: bool,
+        active: bool,
+    ) -> Element<'a, Message> {
+        let key = Control::Transport(index);
+        let (hover, press) = self.motion.sample(key);
+        let enabled = msg.is_some();
+        visual::detent(
+            control_face(glyph, label, msg, primary, active, Some(hover)),
+            key,
+            press,
+            enabled,
+        )
+    }
+
     fn content_width(&self) -> f32 {
-        self.window_size.width - self.sidebar_width() - 8.
+        self.window_size.width - self.sidebar_width() - 3. * OUTER_MARGIN
     }
 
     pub(super) fn shell(&self) -> Element<'_, Message> {
+        if self.screen == Screen::SplitPlayer {
+            return self.split_player();
+        }
+
         let compact = self.window_size.width < 760.;
+        let pane_padding = if compact { 12. } else { 18. };
+        let pane_width = self.content_width() - 2. * pane_padding;
         let busy = self.screen == Screen::Playlists && self.playlists.busy();
-        let nav = |symbol: iced::widget::Svg<'static>,
+        let rail = self.rail_amount();
+        let icon_width = 40. - 13. * rail;
+        let nav = |index,
+                   symbol: iced::widget::Svg<'static>,
                    name: &'static str,
                    screen,
                    msg|
          -> Element<'_, Message> {
-            let active = Some(self.screen) == screen;
-            let face: Element<'_, Message> = if self.sidebar_expanded {
-                row![symbol, text(name).size(13)]
-                    .align_y(Alignment::Center)
-                    .spacing(7)
-                    .into()
+            let top_group = index < 4;
+            let active = if top_group {
+                self.navigation_index() == Some(index)
             } else {
-                container(symbol).center_x(Length::Fill).into()
+                Some(self.screen) == screen
             };
-            let button = material::button(face)
+            let key = Control::Navigation(index);
+            let (hover, press) = self.motion.sample(key);
+            let face = row![
+                container(symbol).center_x(icon_width),
+                container(
+                    text(name)
+                        .size(13)
+                        .font(if active {
+                            material::HEADING
+                        } else {
+                            material::TYPE
+                        })
+                        .color(Color {
+                            a: rail,
+                            ..if active { material::TEXT } else { MUTED }
+                        })
+                        .wrapping(text::Wrapping::None)
+                )
+                .clip(true)
+                .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center);
+            let enabled = !busy && (!active || index == 0);
+            let button = material::button(container(face).center_y(Length::Fill))
                 .width(Length::Fill)
-                .padding(if self.sidebar_expanded {
-                    [5, 6]
-                } else {
-                    [9, 0]
-                })
-                .on_press_maybe((!busy && !active).then_some(msg))
-                .style(move |theme, state| {
-                    if active {
-                        soft_button(theme, state)
-                    } else {
-                        material::text_button(theme, state)
+                .height(34)
+                .padding(0)
+                .on_press_maybe(enabled.then_some(msg))
+                .style(move |theme, _| {
+                    if active && !top_group {
+                        return material::selected_button(theme, button::Status::Active);
                     }
+                    let mut style = material::text_button(theme, button::Status::Active);
+                    if hover > 0. {
+                        style.background = Some(material::glaze(0.14 * hover, 0.045 * hover));
+                    }
+                    style.border = Border::default().rounded(17.);
+                    style
                 });
-            if self.sidebar_expanded {
-                button.into()
-            } else {
+            let button = visual::detent(button, key, press, enabled);
+            if rail < 0.35 {
                 tooltip(
                     button,
-                    text(if name == "Search" {
-                        "Search (Ctrl+K)"
-                    } else {
-                        name
-                    })
-                    .size(13),
+                    text(if index == 0 { "Search (Ctrl+K)" } else { name }).size(13),
                     tooltip::Position::Right,
                 )
                 .style(material::tooltip)
                 .into()
+            } else {
+                button
             }
         };
-        let brand = text("capsule").size(17).font(material::HEADING);
+        let key = Control::Rail;
+        let (hover, press) = self.motion.sample(key);
+        let toggle = tooltip(
+            visual::detent(
+                material::button(
+                    container(icon!("sidebar"))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill),
+                )
+                .width(30)
+                .height(30)
+                .padding(0)
+                .style(move |theme, _| {
+                    let mut style = material::text_button(theme, button::Status::Active);
+                    if hover > 0. {
+                        style.background = Some(material::glaze(0.18 * hover, 0.07 * hover));
+                    }
+                    style
+                })
+                .on_press(Message::ToggleSidebar),
+                key,
+                press,
+                true,
+            ),
+            text(if self.sidebar_expanded {
+                "Collapse sidebar"
+            } else {
+                "Expand sidebar"
+            })
+            .size(13),
+            tooltip::Position::Bottom,
+        )
+        .style(material::tooltip);
+        let header = row![
+            container(
+                text("capsule")
+                    .size(if compact { 14 } else { 17 })
+                    .font(material::HEADING)
+                    .color(Color {
+                        a: rail,
+                        ..material::TEXT
+                    })
+                    .wrapping(text::Wrapping::None)
+            )
+            .clip(true)
+            .width(Length::Fill),
+            toggle,
+            Space::new().width(5. * (1. - rail)),
+        ]
+        .padding([0, 1])
+        .align_y(Alignment::Center);
+        let label = |title| {
+            container(text(title).size(11).color(Color { a: rail, ..MUTED }))
+                .padding(iced::Padding::default().left(icon_width))
+                .align_y(Alignment::Center)
+                .height((23. * rail - 5.).max(0.))
+                .clip(true)
+        };
+        let nav_group = column![
+            nav(
+                0,
+                icon!("search"),
+                "Search",
+                None,
+                Message::Search(super::search::Msg::Open)
+            ),
+            nav(
+                1,
+                icon!("discover"),
+                "Discover",
+                Some(Screen::Discover),
+                Message::ShowDiscover
+            ),
+            nav(
+                2,
+                icon!("library"),
+                "Library",
+                Some(Screen::Library),
+                Message::ShowLibrary
+            ),
+            nav(
+                3,
+                icon!("playlists"),
+                "Playlists",
+                Some(Screen::Playlists),
+                Message::ShowPlaylists
+            ),
+        ]
+        .spacing(5);
+        let indicator_opacity = self.motion.navigation_opacity.value().clamp(0., 1.);
+        let indicator = container(Space::new())
+            .height(34)
+            .width(Length::Fill)
+            .style(move |theme: &iced::Theme| container::Style {
+                background: Some(material::selection(theme, 0.23 * indicator_opacity)),
+                border: Border {
+                    radius: 17_f32.into(),
+                    width: 1.,
+                    color: Color {
+                        a: 0.28 * indicator_opacity,
+                        ..theme.palette().primary
+                    },
+                },
+                ..Default::default()
+            });
+        let indicator = visual::effect(
+            indicator,
+            1.,
+            iced::Vector::new(0., 39. * self.motion.navigation.value().clamp(0., 3.)),
+            1.,
+            false,
+        );
         let sidebar = material::panel(
             self.appearance,
             column![
-                self.sidebar_expanded
-                    .then(|| text("Browse").size(11).color(MUTED)),
-                nav(
-                    icon!("search"),
-                    "Search",
-                    None,
-                    Message::Search(super::search::Msg::Open)
-                ),
-                nav(
-                    icon!("discover"),
-                    "Discover",
-                    Some(Screen::Discover),
-                    Message::ShowDiscover
-                ),
-                nav(
-                    icon!("library"),
-                    "Library",
-                    Some(Screen::Library),
-                    Message::ShowLibrary
-                ),
-                nav(
-                    icon!("playlists"),
-                    "Playlists",
-                    Some(Screen::Playlists),
-                    Message::ShowPlaylists
-                ),
+                header,
+                (rail > 0.31).then(|| label("Browse")),
+                stack![nav_group].push_under(indicator),
                 Space::new().height(Length::Fill),
-                self.sidebar_expanded
-                    .then(|| text("Controls").size(11).color(MUTED)),
-                nav(icon!("folder"), "Open files", None, Message::Browse),
+                (rail > 0.31).then(|| label("Controls")),
+                nav(4, icon!("folder"), "Open files", None, Message::Browse),
                 nav(
+                    5,
                     icon!("audio"),
                     "Audio",
                     Some(Screen::Audio),
                     Message::AudioSettings
                 ),
                 nav(
+                    6,
                     icon!("settings"),
                     "Settings",
                     Some(Screen::Settings),
@@ -227,41 +394,28 @@ impl App {
                 ),
             ]
             .spacing(5),
-            [8, if self.sidebar_expanded { 9 } else { 6 }],
+            [8., 6. + 3. * rail],
             self.sidebar_width(),
             Length::Fill,
         );
-        let body = match self.screen {
-            Screen::Discover => self
-                .discover
-                .view(self.content_width() - if compact { 68. } else { 80. }),
-            Screen::Player => self.listening_room(),
-            Screen::Library => self.library.view(self.appearance).map(Message::Library),
-            Screen::Playlists => self.playlists.view(&self.logo).map(Message::Playlists),
-            Screen::Lyrics => self.lyrics.view(self.content_width()),
-            Screen::Settings => self.settings(),
-            Screen::Audio => material::scrollable(
-                column![
-                    text("Audio").size(23).font(super::material::HEADING),
-                    self.audio_controls()
-                ]
-                .spacing(18),
-            )
-            .into(),
-        };
-        let body = container(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(
-                iced::Padding::default().bottom(if self.screen == Screen::Lyrics { 0 } else { 96 }),
-            );
+        let body = stack![self.screen_layer(self.screen, pane_width, false)];
+        let body = body.extend(
+            Screen::ALL
+                .into_iter()
+                .filter(|&screen| {
+                    screen != self.screen
+                        && self.motion.views[screen as usize].active()
+                        && screen != Screen::SplitPlayer
+                })
+                .map(|screen| self.screen_layer(screen, pane_width, true)),
+        );
         let body: Element<'_, Message> = if self.queue_is_open() {
             stack![
                 container(body).width(Length::Fill).height(Length::Fill),
                 container(iced::widget::opaque(
                     container(self.queue_view()).width(QUEUE_WIDTH)
                 ))
-                .padding(iced::Padding::default().bottom(96))
+                .padding(iced::Padding::default().bottom(DOCK_INSET))
                 .align_right(Length::Fill)
                 .align_bottom(Length::Fill)
             ]
@@ -269,60 +423,73 @@ impl App {
         } else {
             body.into()
         };
-        let middle = row![
-            container(sidebar).padding(iced::Padding::default().top(20).bottom(76)),
-            container(body)
-                .padding(if compact { 12 } else { 18 })
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-        ]
-        .spacing(8)
-        .height(Length::Fill);
-        let bar = row![
-            tooltip(
-                super::material::button(
-                    container(icon!("sidebar"))
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill)
-                )
-                .width(super::SIDEBAR_CONTROL_WIDTH)
-                .height(28)
-                .padding(0)
-                .style(if self.sidebar_expanded {
-                    soft_button
-                } else {
-                    super::material::text_button
-                })
-                .on_press(Message::ToggleSidebar),
-                text(if self.sidebar_expanded {
-                    "Collapse sidebar"
-                } else {
-                    "Expand sidebar"
-                })
-                .size(13),
-                tooltip::Position::Bottom,
-            )
-            .style(super::material::tooltip),
-            container(brand).padding([0, 9])
-        ]
-        .align_y(Alignment::Center)
-        .height(32);
-        #[cfg(windows)]
-        let bar = bar.push(super::frame::controls(self.maximized));
-        let chrome = column![bar, container(middle).padding([0, 9]).height(Length::Fill)]
+        let pane = container(body)
+            .padding(pane_padding)
             .width(Length::Fill)
-            .height(Length::Fill);
-        let art = self.backdrop();
+            .height(Length::Fill)
+            .clip(true);
+        #[cfg(windows)]
+        let pane = column![super::frame::controls(self.maximized), pane];
+        let chrome = container(
+            row![
+                container(sidebar)
+                    .padding(iced::Padding::default().bottom(DOCK_INSET + OUTER_MARGIN)),
+                pane,
+            ]
+            .spacing(OUTER_MARGIN)
+            .height(Length::Fill),
+        )
+        .padding(iced::Padding::new(OUTER_MARGIN).bottom(0.))
+        .width(Length::Fill)
+        .height(Length::Fill);
         stack![
-            super::background::view(art),
+            self.ambient.view(),
             chrome,
             container(self.dock())
-                .padding(9)
+                .padding(OUTER_MARGIN)
                 .align_bottom(Length::Fill)
                 .width(Length::Fill),
         ]
         .into()
+    }
+
+    fn screen_layer(&self, screen: Screen, pane_width: f32, passive: bool) -> Element<'_, Message> {
+        let spring = self.motion.views[screen as usize];
+        let opacity = if !passive && !spring.active() {
+            1.
+        } else {
+            spring.value().clamp(0., 1.)
+        };
+        let body = match screen {
+            Screen::Discover => self.discover.view(pane_width),
+            Screen::Player => self.listening_room(pane_width),
+            Screen::SplitPlayer => return self.split_player(),
+            Screen::Lyrics => {
+                self.lyrics
+                    .view(pane_width, self.window_size.height, &self.motion, opacity)
+            }
+            Screen::Library => self.library.view(self.appearance).map(Message::Library),
+            Screen::Playlists => self.playlists.view(&self.logo).map(Message::Playlists),
+            Screen::Settings => self.settings(),
+            Screen::Audio => material::scrollable(
+                column![
+                    text("Audio").size(23).font(material::HEADING),
+                    self.audio_controls()
+                ]
+                .spacing(18),
+            )
+            .into(),
+        };
+        visual::effect(
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding::default().bottom(DOCK_INSET)),
+            0.992 + 0.008 * opacity,
+            iced::Vector::new(0., if passive { -5. } else { 5. } * (1. - opacity)),
+            opacity,
+            passive,
+        )
     }
 
     fn audio_controls(&self) -> Element<'_, Message> {
@@ -443,21 +610,19 @@ impl App {
             })
     }
 
-    fn listening_room(&self) -> Element<'_, Message> {
-        let has_queue = self.queue.current().is_some();
-        let short = self.window_size.height < 560.;
-        let stage_width = self.content_width() - 44.;
-        let inset = if short || stage_width < 640. { 20 } else { 36 };
+    fn listening_room(&self, width: f32) -> Element<'_, Message> {
+        let has_track = self.queue.current().is_some();
+        let (side, caption_width) =
+            now_playing_metrics(self.window_size, width - 44., self.queue_is_open());
         let status = match &self.transport {
             Transport::Playing(_) => "Now playing",
             Transport::Paused(_) => "Paused",
             Transport::Opening { .. } => "Opening",
             Transport::Failed(_) => "Playback error",
             Transport::Ended(_) => "Finished",
-            Transport::Idle if has_queue => "Stopped",
+            Transport::Idle if has_track => "Stopped",
             Transport::Idle => "",
         };
-        let title_size = if short || stage_width < 640. { 23 } else { 30 };
         let mut caption = column![]
             .spacing(5)
             .width(Length::Fill)
@@ -465,56 +630,197 @@ impl App {
         if !status.is_empty() {
             caption = caption.push(text(status).size(14).color(SECONDARY));
         }
-        caption = caption.push(
-            text(self.track_title())
-                .size(title_size)
-                .font(material::TYPE)
-                .line_height(1.03),
-        );
-        if let Some(artist) = self.artist() {
-            caption = caption.push(text(artist).size(14).color(SECONDARY));
+        if !has_track {
+            caption = caption
+                .push(text("Play your music").size(27).font(material::HEADING))
+                .push(
+                    row![
+                        material::button("Open files")
+                            .on_press(Message::Browse)
+                            .style(material::primary_button),
+                        material::button("Browse library")
+                            .on_press(Message::ShowLibrary)
+                            .style(soft_button)
+                    ]
+                    .spacing(9),
+                );
         }
-        if !has_queue {
-            caption = caption.push(
-                row![
-                    super::material::button("Open files")
-                        .on_press(Message::Browse)
-                        .style(super::material::primary_button),
-                    super::material::button("Browse library")
-                        .on_press(Message::ShowLibrary)
-                        .style(soft_button)
-                ]
-                .spacing(9),
-            );
-        }
-        let (side, caption_width) =
-            now_playing_metrics(self.window_size, stage_width, self.queue_is_open());
         let mut stage = column![]
-            .spacing(18)
+            .spacing(16)
             .width(caption_width)
             .align_x(Alignment::Center);
-        let cover = self.artwork.details.as_ref().and_then(|d| d.art.as_ref());
-        if let Some(art) = cover {
-            // The clip box has to hug the artwork for its rounded corners to be cut.
+        if has_track {
             stage = stage.push(
                 container(
-                    image(&art.cover)
+                    material::button(self.cover_art(side, material::RADIUS))
                         .width(side)
                         .height(side)
-                        .border_radius(material::RADIUS),
+                        .padding(0)
+                        .style(material::text_button)
+                        .on_press(Message::ToggleSplitPlayer),
                 )
-                .width(side)
-                .height(side)
-                .clip(true),
+                .id("now-playing-cover"),
             );
-        } else if self.artwork.loading() {
-            stage = stage.push(super::skeleton::block(side, side));
         }
         container(stage.push(caption))
-            .padding(inset)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .clip(true)
+            .into()
+    }
+
+    fn split_player(&self) -> Element<'_, Message> {
+        let compact = self.window_size.width < 760.;
+        let short = self.window_size.height < 580.;
+        let inset = if compact { 12. } else { 28. };
+        let gap = if compact { 10. } else { 24. };
+        let width = self.window_size.width - 2. * inset;
+        let left = (width * 0.43).min(520.);
+        let right = (width - left - gap).max(1.);
+        let max_cover = if short {
+            self.window_size.height - 268.
+        } else {
+            self.window_size.height - 260.
+        };
+        let side = (left - 16.).min(max_cover).max(60.);
+        let spring = self.motion.views[Screen::SplitPlayer as usize];
+        let amount = if spring.active() {
+            spring.value().clamp(0., 1.)
+        } else {
+            1.
+        };
+
+        let back = container(
+            material::button(
+                row![
+                    icon!("chevron-left").width(12).height(12),
+                    text("Back").size(13),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .style(material::text_button)
+            .on_press(Message::ToggleSplitPlayer),
+        )
+        .id("split-player-back");
+        let chrome = row![back].align_y(Alignment::Center).width(Length::Fill);
+        #[cfg(windows)]
+        let chrome = chrome.push(super::frame::controls(self.maximized));
+
+        let mut details = column![
+            text(self.track_title())
+                .size(if compact { 17 } else { 23 })
+                .font(material::HEADING)
+                .line_height(1.15)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+        ]
+        .spacing(3)
+        .align_x(Alignment::Center);
+        if let Some(artist) = self.artist().filter(|artist| !artist.is_empty()) {
+            details = details.push(
+                text(artist)
+                    .size(13)
+                    .color(MUTED)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
+        }
+        if !short
+            && let Some(album) = self
+                .artwork
+                .details
+                .as_ref()
+                .and_then(|details| details.album.as_deref())
+            && !album.is_empty()
+            && album != self.track_title()
+        {
+            details = details.push(
+                text(album)
+                    .size(12)
+                    .color(MUTED)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
+        }
+
+        let cover = container(
+            material::button(self.cover_art(side, material::RADIUS))
+                .width(side)
+                .height(side)
+                .padding(0)
+                .style(material::text_button)
+                .on_press(Message::ToggleSplitPlayer),
+        )
+        .id("now-playing-cover");
+        let volume = row![
+            icon!("audio").width(14).height(14),
+            slider(0..=100, self.volume, Message::Volume)
+                .width(if compact { 118 } else { 148 })
+                .height(20)
+                .style(material::volume),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let player = column![
+            cover,
+            container(details)
+                .center_x(Length::Fill)
+                .max_height(if short { 62. } else { 92. })
+                .clip(true),
+            self.playback_controls(true),
+            volume,
+        ]
+        .width(left - 12.)
+        .spacing(if short { 8 } else { 14 })
+        .align_x(Alignment::Center);
+        let lyrics = self
+            .lyrics
+            .view(right, self.window_size.height, &self.motion, amount);
+        let pane = row![
+            container(player).center_x(left).center_y(Length::Fill),
+            visual::effect(
+                lyrics,
+                1.,
+                iced::Vector::new(18. * (1. - amount), 0.),
+                amount,
+                false
+            ),
+        ]
+        .spacing(gap)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        stack![
+            self.ambient.view(),
+            container(
+                column![
+                    container(chrome).padding([0., OUTER_MARGIN]),
+                    container(pane).padding([0., inset]),
+                ]
+                .spacing(7)
+            )
+            .padding(iced::Padding::default().top(OUTER_MARGIN))
+            .width(Length::Fill)
+            .height(Length::Fill),
+        ]
+        .into()
+    }
+
+    fn cover_art(&self, side: f32, radius: f32) -> Element<'_, Message> {
+        let cover = self
+            .artwork
+            .details
+            .as_ref()
+            .and_then(|details| details.art.as_ref());
+        if cover.is_none() && self.artwork.loading() {
+            return super::skeleton::block(side, side);
+        }
+        image(cover.map_or(&self.logo, |art| &art.cover))
+            .width(side)
+            .height(side)
+            .content_fit(iced::ContentFit::Cover)
+            .border_radius(radius)
             .into()
     }
 
@@ -558,7 +864,7 @@ impl App {
                     .width(Length::Fill)
                     .padding([6, 8])
                     .style(if selected {
-                        soft_button
+                        material::selected_button
                     } else {
                         super::material::text_button
                     })
@@ -625,20 +931,140 @@ impl App {
             184,
         );
         container(iced::widget::opaque(popup))
-            .padding(iced::Padding::default().right(40).bottom(65))
+            .padding(
+                iced::Padding::default()
+                    .right(OUTER_MARGIN)
+                    .bottom(DOCK_INSET + OUTER_MARGIN),
+            )
             .align_right(Length::Fill)
             .align_bottom(Length::Fill)
             .into()
     }
 
+    fn playback_controls(&self, compact: bool) -> Element<'_, Message> {
+        let item = self.queue.current();
+        let position = self.position();
+        let duration = self.track_duration(position);
+        let elapsed = self.scrub.map(Duration::from_secs_f32).unwrap_or(position);
+        let playing = matches!(self.transport, Transport::Playing(_));
+        let toggle = (item.is_some() && !matches!(self.transport, Transport::Opening { .. }))
+            .then_some(Message::Toggle);
+        let (scrub_hover, scrub_press) = self.motion.sample(Control::Scrubber);
+        let seek: Element<'_, Message> = if let Some(total) = duration.filter(|d| {
+            !d.is_zero()
+                && matches!(
+                    self.transport,
+                    Transport::Playing(_) | Transport::Paused(_) | Transport::Ended(_)
+                )
+        }) {
+            let slider = slider(
+                0.0..=total.as_secs_f32(),
+                elapsed.as_secs_f32().min(total.as_secs_f32()),
+                Message::Scrub,
+            )
+            .height(18)
+            .step(0.05_f32)
+            .on_release(Message::Seek)
+            .style(move |theme, _| material::timeline(theme, scrub_hover, scrub_press));
+            visual::detent(slider, Control::Scrubber, 0., true)
+        } else {
+            container(horizontal_rule(2))
+                .center_y(18)
+                .width(Length::Fill)
+                .into()
+        };
+
+        let transport = row![
+            self.transport_control(
+                0,
+                icon!("shuffle"),
+                "Shuffle upcoming tracks",
+                (self.queue.entries().len() > 1).then_some(Message::Shuffle),
+                false,
+                self.shuffle_order.is_some()
+            ),
+            self.transport_control(
+                1,
+                icon!("previous"),
+                "Previous",
+                self.queue.index().checked_sub(1).map(Message::Select),
+                false,
+                false
+            ),
+            self.transport_control(
+                2,
+                if playing {
+                    icon!("pause")
+                } else {
+                    icon!("play")
+                },
+                if playing { "Pause" } else { "Play" },
+                toggle,
+                true,
+                false
+            ),
+            self.transport_control(
+                3,
+                icon!("next"),
+                "Next",
+                (self.queue.index() + 1 < self.queue.entries().len())
+                    .then(|| Message::Select(self.queue.index() + 1)),
+                false,
+                false
+            ),
+            self.transport_control(
+                4,
+                icon!("repeat"),
+                "Repeat queue",
+                item.map(|_| Message::Repeat),
+                false,
+                self.repeat
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        let timestamp = |value: String, alignment| {
+            text(value)
+                .font(material::CLOCK)
+                .size(11)
+                .color(MUTED)
+                .width(if compact { 38 } else { 52 })
+                .align_x(alignment)
+                .wrapping(text::Wrapping::None)
+        };
+        let timeline = row![
+            timestamp(clock(elapsed), iced::alignment::Horizontal::Right),
+            seek,
+            timestamp(
+                duration.map_or_else(|| "--:--".to_owned(), clock),
+                iced::alignment::Horizontal::Left
+            ),
+        ]
+        .spacing(if compact { 4 } else { 8 })
+        .align_y(Alignment::Center);
+        let transport = container(transport).center_x(Length::Fill);
+        let controls = if compact {
+            column![timeline, transport]
+        } else {
+            column![transport, timeline]
+        };
+        controls.spacing(3).width(Length::Fill).into()
+    }
+
     fn dock(&self) -> Element<'_, Message> {
         let compact = self.window_size.width < 760.;
         let item = self.queue.current();
-        let title = self.track_title();
+        let title = if item.is_some() {
+            self.track_title()
+        } else {
+            "No track"
+        };
         let artist = self.artist();
         let mut meta = column![
             text(title)
                 .size(if compact { 12 } else { 13 })
+                .font(material::HEADING)
+                .color_maybe(item.is_none().then_some(MUTED))
                 .wrapping(text::Wrapping::None)
         ]
         .spacing(4);
@@ -650,127 +1076,44 @@ impl App {
                     .wrapping(text::Wrapping::None),
             );
         }
-        let mut metadata = row![].spacing(9).align_y(Alignment::Center);
-        let cover = self
-            .artwork
-            .details
-            .as_ref()
-            .and_then(|d| d.art.as_ref())
-            .filter(|_| !compact);
-        if let Some(art) = cover {
-            metadata = metadata.push(
-                image(&art.cover)
-                    .width(PLAYER_PILL_HEIGHT - 8.)
-                    .height(PLAYER_PILL_HEIGHT - 8.)
-                    .content_fit(iced::ContentFit::Cover)
-                    .border_radius(material::RADIUS - 4.),
-            );
-        }
-        if cover.is_none() && !compact && self.artwork.loading() {
-            metadata = metadata.push(super::skeleton::block(
-                PLAYER_PILL_HEIGHT - 8.,
-                PLAYER_PILL_HEIGHT - 8.,
-            ));
-        }
-        let metadata = material::button(
-            container(metadata.push(container(meta).width(Length::Fill).clip(true)))
-                .center_y(Length::Fill),
-        )
-        .padding(0)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|theme, status| {
-            let mut style = material::text_button(theme, status);
-            style.border = Border::default().rounded(material::RADIUS - 4.);
-            style
-        })
-        .on_press_maybe(
-            (item.is_some() && !self.playlists.busy() && self.screen != Screen::Player)
-                .then_some(Message::ShowPlayer),
-        );
-        let position = self.position();
-        let duration = self.track_duration(position);
-        let elapsed = self.scrub.map(Duration::from_secs_f32).unwrap_or(position);
-        let playing = matches!(self.transport, Transport::Playing(_));
-        let toggle = (item.is_some() && !matches!(self.transport, Transport::Opening { .. }))
-            .then_some(Message::Toggle);
-        let seek: Element<'_, Message> = if let Some(total) = duration.filter(|d| {
-            !d.is_zero()
-                && matches!(
-                    self.transport,
-                    Transport::Playing(_) | Transport::Paused(_) | Transport::Ended(_)
-                )
-        }) {
-            slider(
-                0.0..=total.as_secs_f32(),
-                elapsed.as_secs_f32().min(total.as_secs_f32()),
-                Message::Scrub,
+        let side = if compact { 32. } else { 44. };
+        let can_open = item.is_some() && !self.playlists.busy();
+        let thumbnail = material::button(self.cover_art(side, material::INNER_RADIUS))
+            .width(side)
+            .height(side)
+            .padding(0)
+            .style(material::text_button)
+            .on_press_maybe(can_open.then_some(Message::ToggleSplitPlayer));
+        let metadata = row![
+            thumbnail,
+            material::button(
+                container(meta)
+                    .width(Length::Fill)
+                    .center_y(Length::Fill)
+                    .clip(true)
             )
-            .height(18)
-            .step(0.05_f32)
-            .on_release(Message::Seek)
-            .style(material::timeline)
-            .into()
-        } else {
-            container(horizontal_rule(2))
-                .center_y(18)
-                .width(Length::Fill)
-                .into()
-        };
-
-        let transport = row![
-            control(
-                icon!("shuffle"),
-                "Shuffle upcoming tracks",
-                (self.queue.entries().len() > 1).then_some(Message::Shuffle),
-                false,
-                self.shuffle_order.is_some()
-            ),
-            control(
-                icon!("previous"),
-                "Previous",
-                self.queue.index().checked_sub(1).map(Message::Select),
-                false,
-                false
-            ),
-            control(
-                if playing {
-                    icon!("pause")
+            .width(Length::Fill)
+            .height(side)
+            .padding(0)
+            .style(|_, status| button::Style {
+                text_color: if status == button::Status::Hovered {
+                    Color::WHITE
                 } else {
-                    icon!("play")
+                    material::TEXT
                 },
-                if playing { "Pause" } else { "Play" },
-                toggle,
-                true,
-                false
-            ),
-            control(
-                icon!("next"),
-                "Next",
-                (self.queue.index() + 1 < self.queue.entries().len())
-                    .then(|| Message::Select(self.queue.index() + 1)),
-                false,
-                false
-            ),
-            control(
-                icon!("repeat"),
-                "Repeat queue",
-                item.map(|_| Message::Repeat),
-                false,
-                self.repeat
+                ..Default::default()
+            })
+            .on_press_maybe(
+                (can_open && self.screen != Screen::Player).then_some(Message::ShowPlayer)
             ),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-        let timeline = row![
-            text(clock(elapsed)).size(11),
-            seek,
-            text(duration.map_or_else(|| "--:--".to_owned(), clock)).size(11),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        .spacing(9)
+        .padding([0, 4])
+        .align_y(Alignment::Center)
+        .width(if compact { 132 } else { 216 });
         let options = row![
-            control(
+            self.transport_control(
+                5,
                 icon!("lyrics"),
                 if self.screen == Screen::Lyrics {
                     "Hide lyrics"
@@ -781,14 +1124,16 @@ impl App {
                 false,
                 self.screen == Screen::Lyrics
             ),
-            control(
-                icon!("audio"),
-                "Volume",
-                Some(Message::ToggleVolume),
+            self.transport_control(
+                6,
+                icon!("settings"),
+                "Audio output",
+                (!self.playlists.busy()).then_some(Message::AudioSettings),
                 false,
-                self.volume_is_open(),
+                self.screen == Screen::Audio,
             ),
-            control(
+            self.transport_control(
+                7,
                 icon!("queue"),
                 if self.queue_is_open() {
                     "Hide queue"
@@ -799,47 +1144,26 @@ impl App {
                 false,
                 self.queue_is_open()
             ),
+            self.transport_control(
+                8,
+                icon!("audio"),
+                "Volume",
+                Some(Message::ToggleVolume),
+                false,
+                self.volume_is_open(),
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        let playback = column![
-            container(iced::widget::opaque(material::floating(
-                self.appearance,
-                transport,
-                [4, 10],
-                Length::Shrink,
-                42,
-            )))
-            .center_x(Length::Fill),
-            iced::widget::opaque(material::floating(
-                self.appearance,
-                container(timeline).center_y(Length::Fill),
-                [6, 10],
-                Length::Fill,
-                PLAYER_PILL_HEIGHT,
-            )),
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-        let pills = row![
-            iced::widget::opaque(material::floating(
-                self.appearance,
-                metadata,
-                [4, 4],
-                if compact { 106 } else { 220 },
-                PLAYER_PILL_HEIGHT,
-            )),
+        let playback = self.playback_controls(false);
+        let face = row![
+            metadata,
             playback,
-            iced::widget::opaque(material::floating(
-                self.appearance,
-                container(options).center_y(Length::Fill),
-                [8, 10],
-                117,
-                PLAYER_PILL_HEIGHT,
-            )),
+            container(options).align_right(if compact { 132 } else { 200 }),
         ]
-        .spacing(10)
-        .align_y(Alignment::End);
+        .spacing(if compact { 8 } else { 14 })
+        .align_y(Alignment::Center)
+        .height(Length::Fill);
         let mut dock = column![].spacing(6);
         if let Transport::Failed(error) = &self.transport {
             dock = dock.push(text(error).size(12).color(MUTED));
@@ -852,6 +1176,13 @@ impl App {
                     .size(12),
             );
         }
-        dock.push(pills).into()
+        dock.push(iced::widget::opaque(material::floating(
+            self.appearance,
+            face,
+            [6, 10],
+            Length::Fill,
+            DOCK_HEIGHT,
+        )))
+        .into()
     }
 }

@@ -1,4 +1,4 @@
-use super::Message;
+use super::{Message, background};
 use iced::{Task, widget::image::Handle};
 use lofty::{
     file::AudioFile,
@@ -42,6 +42,7 @@ pub(super) enum Request<'a> {
 pub(super) struct Artwork {
     key: Option<Key>,
     pending: bool,
+    pub(super) tint: Option<background::Tint>,
     pub details: Option<Details>,
     pub error: Option<String>,
 }
@@ -63,6 +64,7 @@ impl Artwork {
         if self.key != key {
             self.key = key;
             self.details = None;
+            self.tint = None;
             self.error = None;
         }
         if self.pending || self.details.is_some() || self.error.is_some() {
@@ -140,7 +142,13 @@ impl Artwork {
         self.pending = false;
         if self.key.as_ref() == Some(key) {
             match result {
-                Ok(details) => self.details = Some(details),
+                Ok(details) => {
+                    self.tint = details
+                        .art
+                        .as_ref()
+                        .and_then(|art| background::tint(&art.cover));
+                    self.details = Some(details);
+                }
                 Err(e) => self.error = Some(e),
             }
         }

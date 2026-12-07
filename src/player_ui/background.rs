@@ -4,20 +4,116 @@ use iced::{
     widget::{container, image, stack},
 };
 use std::path::Path;
+use std::time::Instant;
+
+struct Layer {
+    canvas: Option<image::Handle>,
+    weight: super::motion::Spring,
+}
+
+pub(super) struct Transition {
+    layers: Vec<Layer>,
+    target: Option<image::Handle>,
+}
+
+impl Default for Transition {
+    fn default() -> Self {
+        Self {
+            layers: vec![Layer {
+                canvas: None,
+                weight: super::motion::Spring::new(1., 12., 0.004),
+            }],
+            target: None,
+        }
+    }
+}
+
+impl Transition {
+    pub(super) fn active(&self) -> bool {
+        self.layers.iter().any(|layer| layer.weight.active())
+    }
+
+    pub(super) fn retarget(&mut self, target: Option<image::Handle>, now: Instant) {
+        if self.target == target {
+            return;
+        }
+        self.target = target;
+        let mut found = false;
+        for layer in &mut self.layers {
+            let selected = layer.canvas == self.target;
+            found |= selected;
+            layer.weight.retarget(if selected { 1. } else { 0. }, now);
+        }
+        if !found {
+            let mut weight = super::motion::Spring::new(0., 12., 0.004);
+            weight.retarget(1., now);
+            self.layers.push(Layer {
+                canvas: self.target.clone(),
+                weight,
+            });
+        }
+    }
+
+    pub(super) fn step(&mut self, now: Instant) {
+        self.layers.retain_mut(|layer| {
+            layer.weight.step(now);
+            layer.weight.active() || layer.weight.value() > 0.
+        });
+    }
+
+    pub(super) fn view<'a, M: 'a>(&'a self) -> Element<'a, M> {
+        let mut total = 0.;
+        let layers = self.layers.iter().filter_map(|layer| {
+            let weight = layer.weight.value().clamp(0., 1.);
+            if weight == 0. {
+                return None;
+            }
+            total += weight;
+            let opacity = weight / total;
+            let face: Element<'a, M> = if let Some(canvas) = &layer.canvas {
+                image(canvas)
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(ContentFit::Cover)
+                    .opacity(opacity)
+                    .into()
+            } else {
+                container(iced::widget::Space::new())
+                    .width(Fill)
+                    .height(Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Color { a: opacity, ..BASE }.into()),
+                        ..Default::default()
+                    })
+                    .into()
+            };
+            Some(face)
+        });
+        stack![base()].extend(layers).into()
+    }
+}
 
 pub(super) const BASE: Color = Color::from_rgb8(16, 18, 24);
+pub(super) const FALLBACK_ACCENT: Color = Color::from_rgb8(178, 184, 196);
+
+#[derive(Debug, Clone)]
+pub(super) struct Tint {
+    pub canvas: image::Handle,
+    pub accent: Color,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PageArt {
     pub cover: image::Handle,
-    pub colors: image::Handle,
+    pub tint: Tint,
 }
 impl PageArt {
     fn new(cover: image::Handle) -> Option<Self> {
-        let colors = colors(&cover)?;
-        Some(Self { cover, colors })
+        let tint = tint(&cover)?;
+        Some(Self { cover, tint })
     }
 }
-pub(super) fn colors(cover: &image::Handle) -> Option<image::Handle> {
+pub(super) fn tint(cover: &image::Handle) -> Option<Tint> {
     let image::Handle::Rgba {
         width,
         height,
@@ -34,6 +130,12 @@ pub(super) fn colors(cover: &image::Handle) -> Option<image::Handle> {
     )?;
     let small = ::image::imageops::resize(&source, 32, 32, ::image::imageops::FilterType::Triangle);
     let palette = palette(&small)?;
+    let hue = Hsl::from_rgb(palette[0].rgb);
+    let [r, g, b] = Hsl {
+        lightness: 0.74,
+        ..hue
+    }
+    .rgb();
     let mut colors = ::image::RgbaImage::new(64, 64);
     for (x, y, pixel) in colors.enumerate_pixels_mut() {
         let position = [x as f32 / 63., y as f32 / 63.];
@@ -50,7 +152,10 @@ pub(super) fn colors(cover: &image::Handle) -> Option<image::Handle> {
             255,
         ]);
     }
-    Some(image::Handle::from_rgba(64, 64, colors.into_raw()))
+    Some(Tint {
+        canvas: image::Handle::from_rgba(64, 64, colors.into_raw()),
+        accent: Color::from_rgb(r, g, b),
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,7 +278,7 @@ fn palette(source: &::image::RgbaImage) -> Option<[Glow; 4]> {
         if neutral.weight < 0.001 {
             return None;
         }
-        let mut glow = neutral.glow(0.08);
+        let mut glow = neutral.glow(0.14);
         let grey = glow.rgb.iter().sum::<f32>() / 3.;
         glow.rgb = [grey; 3];
         return Some([
@@ -238,26 +343,15 @@ pub(super) fn artist(path: &Path) -> Option<PageArt> {
         })
         .or_else(|| album(path))
 }
-pub(super) fn view<'a, M: 'a>(art: Option<&'a image::Handle>) -> Element<'a, M> {
-    let base = container(iced::widget::Space::new())
+fn base<'a, M: 'a>() -> Element<'a, M> {
+    container(iced::widget::Space::new())
         .width(Fill)
         .height(Fill)
         .style(|_| container::Style {
             background: Some(BASE.into()),
             ..Default::default()
-        });
-    if let Some(art) = art {
-        stack![
-            base,
-            image(art)
-                .width(Fill)
-                .height(Fill)
-                .content_fit(ContentFit::Cover)
-        ]
+        })
         .into()
-    } else {
-        base.into()
-    }
 }
 
 #[cfg(test)]
@@ -281,7 +375,7 @@ mod tests {
             height,
             pixels,
             ..
-        } = result.colors
+        } = result.tint.canvas
         else {
             panic!("RGBA backdrop")
         };
@@ -324,14 +418,19 @@ mod tests {
             [255, 0, 0],
             [0, 255, 0],
             [0, 0, 255],
+            [31, 4, 9],
+            [2, 34, 10],
+            [4, 7, 30],
         ] {
             let source = ::image::RgbaImage::from_pixel(
                 16,
                 16,
                 ::image::Rgba([rgb[0], rgb[1], rgb[2], 255]),
             );
-            let result = colors(&image::Handle::from_rgba(16, 16, source.into_raw())).unwrap();
-            let image::Handle::Rgba { pixels, .. } = result else {
+            let result = tint(&image::Handle::from_rgba(16, 16, source.into_raw())).unwrap();
+            let accent = result.accent;
+            let accent = luminance([accent.r, accent.g, accent.b]);
+            let image::Handle::Rgba { pixels, .. } = result.canvas else {
                 panic!("RGBA canvas")
             };
             for pixel in pixels.chunks_exact(4) {
@@ -341,6 +440,7 @@ mod tests {
                     (foreground + 0.05) / (background + 0.05) >= 4.5,
                     "secondary text contrast for {rgb:?}"
                 );
+                assert!((accent + 0.05) / (background + 0.05) >= 3.);
                 assert_eq!(pixel[3], 255);
             }
         }
@@ -355,12 +455,12 @@ mod tests {
                 .all(|glow| Hsl::from_rgb(glow.rgb).saturation < 0.01)
         );
         let transparent = image::Handle::from_rgba(2, 2, vec![0; 16]);
-        assert!(colors(&transparent).is_none());
+        assert!(tint(&transparent).is_none());
     }
     #[test]
     fn cover_light_reaches_sidebar_and_lower_controls() {
         let cover = image::Handle::from_rgba(1, 1, vec![30, 160, 220, 255]);
-        let image::Handle::Rgba { pixels, .. } = colors(&cover).expect("ambient cover") else {
+        let image::Handle::Rgba { pixels, .. } = tint(&cover).expect("ambient cover").canvas else {
             panic!("RGBA canvas")
         };
         let base = [BASE.r, BASE.g, BASE.b].map(|value| (value * 255.).round() as i16);

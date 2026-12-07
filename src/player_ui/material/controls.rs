@@ -199,8 +199,16 @@ fn slider_style(theme: &Theme, status: slider::Status, radius: f32, width: f32) 
 pub(in crate::player_ui) fn range(theme: &Theme, status: slider::Status) -> slider::Style {
     slider_style(theme, status, 6., 4.)
 }
-pub(in crate::player_ui) fn timeline(theme: &Theme, status: slider::Status) -> slider::Style {
-    slider_style(theme, status, 3., 2.)
+pub(in crate::player_ui) fn timeline(theme: &Theme, hover: f32, press: f32) -> slider::Style {
+    let mut style = slider_style(
+        theme,
+        slider::Status::Active,
+        3. + hover + 1.5 * press,
+        3. + 1.5 * hover + press,
+    );
+    style.rail.backgrounds.0 = theme.palette().primary.into();
+    style.handle.background = TEXT.into();
+    style
 }
 pub(in crate::player_ui) fn volume(theme: &Theme, status: slider::Status) -> slider::Style {
     slider_style(theme, status, 5., 3.)

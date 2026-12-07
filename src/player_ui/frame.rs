@@ -223,9 +223,11 @@ unsafe extern "system" fn hit_test(
                         return hit as LRESULT;
                     }
                 }
-                if y < px(HEIGHT)
-                    && x >= px(super::SIDEBAR_CONTROL_WIDTH)
-                    && x < width - px(3 * CONTROL)
+                let margin = super::dock::OUTER_MARGIN as u32;
+                if y >= px(margin)
+                    && y < px(margin + HEIGHT)
+                    && x >= px(2 * margin + super::dock::SIDEBAR_WIDTH as u32)
+                    && x < width - px(margin + 3 * CONTROL)
                 {
                     return HTCAPTION as LRESULT;
                 }

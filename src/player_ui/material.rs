@@ -6,8 +6,41 @@ pub(super) use controls::{range, select, select_menu, switch, timeline, volume};
 use iced::{Border, Color, Element, Font, Length, Padding, Theme, widget::container};
 
 pub(super) const RADIUS: f32 = 12.;
+pub(super) const INNER_RADIUS: f32 = 8.;
 pub(super) const TEXT: Color = Color::from_rgb8(244, 246, 250);
 pub(super) const SECONDARY: Color = Color::from_rgb8(193, 199, 210);
+pub(super) const CLOCK: Font = Font::MONOSPACE;
+
+pub(super) fn selection(theme: &Theme, alpha: f32) -> iced::Background {
+    Color {
+        a: alpha,
+        ..theme.palette().primary
+    }
+    .into()
+}
+
+pub(super) fn selected_button(
+    theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    use iced::widget::button::{Status, Style};
+    let hover = matches!(status, Status::Hovered | Status::Pressed);
+    let accent = theme.palette().primary;
+    Style {
+        background: Some(selection(theme, if hover { 0.31 } else { 0.23 })),
+        text_color: Color::from_rgb(
+            0.78 + 0.22 * accent.r,
+            0.78 + 0.22 * accent.g,
+            0.78 + 0.22 * accent.b,
+        ),
+        border: Border {
+            radius: 24.into(),
+            width: 1.,
+            color: Color { a: 0.28, ..accent },
+        },
+        ..Style::default()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Elevation {

@@ -12,6 +12,7 @@ use std::{
 };
 
 const FEATURED: usize = 6;
+const FEATURED_CARD_INSET: f32 = 6.;
 const PAGE_SIZE: usize = 9;
 const FEATURED_SCROLL: &str = "discover-featured-songs";
 const SONG_SCROLL: &str = "discover-songs";
@@ -41,24 +42,12 @@ enum State {
 pub(super) enum Msg {
     FeaturedStep { forward: bool, width: f32 },
     FeaturedScrolled(f32),
+    InterruptFeatured,
+    InterruptSongs,
     SongPage { page: usize, width: f32 },
     SongScrolled { offset: f32, width: f32 },
     Snap { revision: u64, width: f32 },
     Animate(Instant),
-}
-struct Motion {
-    from: f32,
-    to: f32,
-    started: Instant,
-}
-impl Motion {
-    fn offset(&self, now: Instant) -> (f32, bool) {
-        let t = (now.saturating_duration_since(self.started).as_secs_f32() / 0.24).min(1.);
-        (
-            self.from + (self.to - self.from) * (1. - (1. - t).powi(3)),
-            t == 1.,
-        )
-    }
 }
 #[derive(Default)]
 pub(super) struct Pane {
@@ -68,19 +57,10 @@ pub(super) struct Pane {
     song_offset: f32,
     song_page: usize,
     scroll_revision: u64,
-    featured_motion: Option<Motion>,
-    song_motion: Option<Motion>,
+    featured_motion: Option<super::motion::Spring>,
+    song_motion: Option<super::motion::Spring>,
     artwork_error: bool,
-    backdrop: Option<image::Handle>,
-}
-fn animate() -> Task<Message> {
-    Task::perform(
-        async {
-            tokio::time::sleep(Duration::from_millis(16)).await;
-            Instant::now()
-        },
-        |now| Message::Discover(Msg::Animate(now)),
-    )
+    backdrop: Option<background::Tint>,
 }
 fn scroll(id: &'static str, x: f32) -> Task<Message> {
     operation::scroll_to(id, scrollable::AbsoluteOffset { x, y: 0. })
@@ -119,7 +99,7 @@ impl Pane {
             &[]
         }
     }
-    pub(super) fn backdrop(&self) -> Option<&image::Handle> {
+    pub(super) fn tint(&self) -> Option<&background::Tint> {
         self.backdrop.as_ref()
     }
     pub(super) fn refresh(&mut self, provider: Arc<Youtube>) -> Task<Message> {
@@ -222,7 +202,7 @@ impl Pane {
             };
             if index == 0 {
                 self.backdrop = match &cover {
-                    Cover::Ready(cover) => background::colors(cover),
+                    Cover::Ready(cover) => background::tint(cover),
                     _ => None,
                 };
             }
@@ -239,31 +219,32 @@ impl Pane {
     pub(super) fn update(&mut self, msg: Msg) -> Task<Message> {
         match msg {
             Msg::FeaturedScrolled(offset) => self.featured_offset = offset,
+            Msg::InterruptFeatured => self.featured_motion = None,
+            Msg::InterruptSongs => self.song_motion = None,
             Msg::FeaturedStep { forward, width } => {
                 let stride = card_width(width) + 12.;
                 let from = self.featured_offset;
                 let max = (stride * self.picks().len().min(FEATURED) as f32 - 12. - width).max(0.);
-                let to = (self.featured_motion.as_ref().map_or(from, |m| m.to)
-                    + if forward { stride } else { -stride })
-                .clamp(0., max);
-                self.featured_motion = Some(Motion {
-                    from,
-                    to,
-                    started: Instant::now(),
-                });
-                return animate();
+                let spring = self
+                    .featured_motion
+                    .get_or_insert_with(|| super::motion::Spring::new(from, 28., 0.35));
+                let target =
+                    (spring.target() + if forward { stride } else { -stride }).clamp(0., max);
+                spring.retarget(target, Instant::now());
             }
             Msg::SongPage { page, width } if page < 2 => {
                 self.song_page = page;
-                self.song_motion = Some(Motion {
-                    from: self.song_offset,
-                    to: page as f32 * width,
-                    started: Instant::now(),
-                });
-                return animate();
+                self.scroll_revision += 1;
+                let spring = self
+                    .song_motion
+                    .get_or_insert_with(|| super::motion::Spring::new(self.song_offset, 28., 0.35));
+                spring.retarget(page as f32 * width, Instant::now());
             }
             Msg::SongScrolled { offset, width } => {
                 self.song_offset = offset;
+                if self.song_motion.is_some() {
+                    return Task::none();
+                }
                 self.song_page = usize::from(offset >= width * 0.5);
                 self.scroll_revision += 1;
                 let revision = self.scroll_revision;
@@ -297,16 +278,13 @@ impl Pane {
                     (SONG_SCROLL, &mut self.song_motion, &mut self.song_offset),
                 ] {
                     if let Some(current) = motion {
-                        let (x, finished) = current.offset(now);
-                        *offset = x;
-                        tasks.push(scroll(id, x));
-                        if finished {
+                        current.step(now);
+                        *offset = current.value();
+                        tasks.push(scroll(id, *offset));
+                        if !current.active() {
                             *motion = None;
                         }
                     }
-                }
-                if self.featured_motion.is_some() || self.song_motion.is_some() {
-                    tasks.push(animate());
                 }
                 return Task::batch(tasks);
             }
@@ -315,10 +293,23 @@ impl Pane {
         Task::none()
     }
 
+    pub(super) fn animating(&self) -> bool {
+        self.featured_motion.is_some() || self.song_motion.is_some()
+    }
+
+    pub(super) fn frame(&mut self, now: Instant) -> Task<Message> {
+        if self.animating() {
+            self.update(Msg::Animate(now))
+        } else {
+            Task::none()
+        }
+    }
+
     fn song<'a>(&'a self, index: usize, pick: &'a Pick, compact: bool) -> Element<'a, Message> {
         let title = column![
             text(&pick.track.title)
                 .size(13)
+                .font(material::HEADING)
                 .wrapping(text::Wrapping::None),
             text(&pick.track.artist)
                 .size(12)
@@ -380,7 +371,10 @@ impl Pane {
         };
         let mut page = column![
             row![
-                text("Discover").size(23).font(material::HEADING),
+                text("Discover")
+                    .size(30)
+                    .font(material::HEADING)
+                    .line_height(1.12),
                 horizontal(),
                 material::button("Refresh picks")
                     .style(dock::soft_button)
@@ -398,14 +392,18 @@ impl Pane {
             }
             State::Idle | State::Loading => {
                 let side = card_width(width);
+                let cover_width = side - 2. * FEATURED_CARD_INSET;
                 let cards = (0..FEATURED).fold(row![].spacing(12), |cards, _| {
                     cards.push(
-                        column![
-                            super::skeleton::block(side, side * 0.75),
-                            super::skeleton::block(side * 0.75, 16.),
-                            super::skeleton::block(side * 0.45, 12.),
-                        ]
-                        .spacing(10)
+                        container(
+                            column![
+                                super::skeleton::block(cover_width, cover_width * 0.75),
+                                super::skeleton::block(cover_width * 0.75, 16.),
+                                super::skeleton::block(cover_width * 0.45, 12.),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(FEATURED_CARD_INSET)
                         .width(side),
                     )
                 });
@@ -422,13 +420,13 @@ impl Pane {
                 return material::scrollable(
                     page.push(
                         text("For your next listen")
-                            .size(18)
+                            .size(21)
                             .font(material::HEADING),
                     )
                     .push(material::scrollable(cards).width(width).direction(
                         scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()),
                     ))
-                    .push(text("More to explore").size(18).font(material::HEADING))
+                    .push(text("More to explore").size(21).font(material::HEADING))
                     .push(grid)
                     .padding(iced::Padding::default().left(5).right(18)),
                 )
@@ -450,7 +448,7 @@ impl Pane {
         page = page.push(
             row![
                 text("For your next listen")
-                    .size(18)
+                    .size(21)
                     .font(material::HEADING),
                 horizontal(),
                 arrow(
@@ -474,6 +472,7 @@ impl Pane {
             .spacing(5),
         );
         let card_width = card_width(width);
+        let cover_width = card_width - 2. * FEATURED_CARD_INSET;
         let cards = self.picks().iter().take(FEATURED).enumerate().fold(
             row![].spacing(12),
             |cards, (index, pick)| {
@@ -481,11 +480,11 @@ impl Pane {
                     column![
                         material::button(
                             column![
-                                art(pick, card_width, card_width * 0.75),
+                                art(pick, cover_width, cover_width * 0.75),
                                 container(
                                     column![
                                         text(&pick.track.title)
-                                            .size(15)
+                                            .size(16)
                                             .font(material::HEADING)
                                             .wrapping(text::Wrapping::None),
                                         text(&pick.track.artist)
@@ -495,13 +494,14 @@ impl Pane {
                                     ]
                                     .spacing(5)
                                 )
-                                .width(card_width)
+                                .padding([0., 4.])
+                                .width(cover_width)
                                 .clip(true),
                             ]
                             .spacing(10),
                         )
                         .style(material::text_button)
-                        .padding(0)
+                        .padding(FEATURED_CARD_INSET)
                         .width(card_width)
                         .on_press(Message::DiscoverPlay {
                             revision: self.revision,
@@ -529,7 +529,7 @@ impl Pane {
                 ))
             },
         );
-        page = page.push(
+        page = page.push(super::motion::visual::observe_scroll(
             material::scrollable(cards)
                 .width(width)
                 .id(FEATURED_SCROLL)
@@ -539,11 +539,14 @@ impl Pane {
                 .on_scroll(|viewport| {
                     Message::Discover(Msg::FeaturedScrolled(viewport.absolute_offset().x))
                 }),
-        );
+            self.featured_motion
+                .is_some()
+                .then_some(Message::Discover(Msg::InterruptFeatured)),
+        ));
         let page_control = |page| Message::Discover(Msg::SongPage { page, width });
         page = page.push(
             row![
-                text("More to explore").size(18).font(material::HEADING),
+                text("More to explore").size(21).font(material::HEADING),
                 horizontal(),
                 text(format!("{} / 2", self.song_page + 1))
                     .size(12)
@@ -585,7 +588,7 @@ impl Pane {
             }
             pages = pages.push(grid);
         }
-        page = page.push(
+        page = page.push(super::motion::visual::observe_scroll(
             material::scrollable(pages)
                 .width(width)
                 .id(SONG_SCROLL)
@@ -598,20 +601,23 @@ impl Pane {
                         width,
                     })
                 }),
-        );
+            self.song_motion
+                .is_some()
+                .then_some(Message::Discover(Msg::InterruptSongs)),
+        ));
         page = page.push(
             container(
                 row![
                     material::button("1")
                         .style(if self.song_page == 0 {
-                            dock::soft_button
+                            material::selected_button
                         } else {
                             material::secondary_button
                         })
                         .on_press(page_control(0)),
                     material::button("2")
                         .style(if self.song_page == 1 {
-                            dock::soft_button
+                            material::selected_button
                         } else {
                             material::secondary_button
                         })
@@ -731,19 +737,20 @@ mod tests {
         let second = pane.picks()[1].track.id.clone();
         let cover = || image::Handle::from_rgba(4, 4, vec![120; 4 * 4 * 4]);
         pane.cover(3, &second, Ok(Some(cover())));
-        assert!(pane.backdrop().is_none());
+        assert!(pane.tint().is_none());
         pane.cover(3, &first, Ok(Some(cover())));
-        let backdrop = pane.backdrop().expect("first cover colors").clone();
+        let backdrop = pane.tint().expect("first cover colors").canvas.clone();
         pane.cover(3, &second, Ok(Some(cover())));
-        assert_eq!(pane.backdrop(), Some(&backdrop));
+        assert_eq!(pane.tint().map(|tint| &tint.canvas), Some(&backdrop));
         let _ = pane.refresh(Arc::new(Youtube::default()));
-        assert!(pane.backdrop().is_none());
+        assert!(pane.tint().is_none());
         pane.cover(3, &first, Ok(Some(cover())));
-        assert!(pane.backdrop().is_none());
+        assert!(pane.tint().is_none());
     }
     #[test]
-    fn cover_tint_follows_navigation_across_the_app() -> anyhow::Result<()> {
-        use super::super::{App, Screen};
+    fn playing_cover_tint_follows_navigation_and_ignores_stale_artwork() -> anyhow::Result<()> {
+        use super::super::{App, QueueItem, Screen, Source, artwork};
+        use std::path::PathBuf;
         let mut app = App::new(
             iced::Theme::Dark,
             capsule::audio::Player::new()?,
@@ -761,17 +768,66 @@ mod tests {
                 vec![40, 120, 180, 255],
             ))),
         );
-        let tint = app.backdrop().expect("cover tint").clone();
+        let discover = app.backdrop().expect("idle Discover tint").clone();
+        let first = PathBuf::from("first.wav");
+        let second = PathBuf::from("second.wav");
+        app.queue = [first.clone(), second.clone()]
+            .into_iter()
+            .map(Source::File)
+            .map(QueueItem::Direct)
+            .collect();
+        let _ = app.update(Message::Tick);
+        assert!(app.backdrop().is_none());
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+        assert_eq!(app.theme.palette().primary, background::FALLBACK_ACCENT);
+
+        let details = |pixel: Vec<u8>| {
+            Ok(artwork::Details {
+                art: Some(artwork::Sleeve {
+                    cover: image::Handle::from_rgba(1, 1, pixel),
+                }),
+                ..Default::default()
+            })
+        };
+        let _ = app.update(Message::Artwork(
+            artwork::Key::File(first.clone()),
+            details(vec![20, 45, 10, 255]),
+        ));
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+        let tint = app.backdrop().expect("playing cover tint").clone();
+        let accent = app.theme.palette().primary;
+        assert_ne!(tint, discover);
+        assert!(accent.g > accent.r && accent.g > accent.b);
         for screen in [
             Screen::Discover,
             Screen::Library,
             Screen::Playlists,
+            Screen::Player,
+            Screen::Lyrics,
             Screen::Audio,
             Screen::Settings,
         ] {
             app.screen = screen;
             assert_eq!(app.backdrop(), Some(&tint));
         }
+        assert!(app.queue.select(1));
+        let _ = app.update(Message::Tick);
+        assert!(app.backdrop().is_none());
+        let _ = app.update(Message::Artwork(
+            artwork::Key::File(first),
+            details(vec![20, 45, 10, 255]),
+        ));
+        assert!(app.backdrop().is_none());
+        let _ = app.update(Message::Artwork(
+            artwork::Key::File(second),
+            details(vec![0, 0, 0, 255]),
+        ));
+        assert!(app.backdrop().is_some());
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+        let neutral = app.theme.palette().primary;
+        assert_eq!(neutral.r, neutral.g);
+        assert_eq!(neutral.g, neutral.b);
+        assert!(neutral.r >= 0.7);
         Ok(())
     }
     #[test]

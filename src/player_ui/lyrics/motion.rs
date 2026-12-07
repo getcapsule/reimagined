@@ -1,63 +1,150 @@
-use std::time::Instant;
+use crate::player_ui::motion::Spring;
+use iced::advanced::widget::{
+    Id, Operation, operate,
+    operation::{Outcome, Scrollable, scrollable::AbsoluteOffset},
+};
+use iced::{Rectangle, Task, Vector};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
-#[derive(Debug, Default)]
+pub(super) const SCROLLER: &str = "lyrics-lines";
+
+pub(super) const ACTIVE_LINE: &str = "active-lyric-line";
+
 pub(super) struct Follow {
-    from: f32,
-    target: f32,
-    value: f32,
-    started: Option<Instant>,
+    pub spring: Spring,
+    generation: Arc<AtomicU64>,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self {
+            spring: Spring::new(0., 18., 0.35),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 impl Follow {
-    pub(super) fn moving(&self) -> bool {
-        self.started.is_some()
+    pub fn cancel(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.spring.jump(self.spring.value());
     }
-    pub(super) fn retarget(&mut self, target: f32, now: Instant) {
-        let _ = self.sample(now);
-        self.from = self.value;
-        self.target = target;
-        self.started = (self.from != target).then_some(now);
+
+    pub fn invalidate(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::Relaxed) + 1
     }
-    pub(super) fn sample(&mut self, now: Instant) -> Option<f32> {
-        let started = self.started?;
-        let progress = (now.saturating_duration_since(started).as_secs_f32() / 0.4).min(1.);
-        self.value = self.from + (self.target - self.from) * (1. - (1. - progress).powi(3));
-        if progress >= 1. {
-            self.started = None;
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn scroll<M: Send + 'static>(&self, y: f32) -> Task<M> {
+        operate(Scroll {
+            generation: Arc::clone(&self.generation),
+            expected: self.generation(),
+            y,
+        })
+    }
+
+    pub fn advance<M: Send + 'static>(&mut self, now: Instant) -> Task<M> {
+        if self.spring.step(now) {
+            self.scroll(self.spring.value().max(0.))
+        } else {
+            Task::none()
         }
-        Some(self.value)
     }
 }
 
-pub(super) fn line(position: i128, start: u64, next: Option<u64>) -> f32 {
-    let fade = |start| super::word_highlight_with_duration(position, start, 240.);
-    fade(start) * (1. - next.map_or(0., fade))
+struct Scroll {
+    generation: Arc<AtomicU64>,
+    expected: u64,
+    y: f32,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
+impl<M> Operation<M> for Scroll {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<M>)) {
+        if self.generation.load(Ordering::Relaxed) == self.expected {
+            operate(self);
+        }
+    }
 
-    #[test]
-    fn lines_crossfade_and_follow_moves_between_positions() {
-        assert_eq!(line(1000, 1000, Some(2000)), 0.);
-        assert_eq!(line(1120, 1000, Some(2000)), 0.5);
-        assert_eq!(line(1240, 1000, Some(2000)), 1.);
-        assert_eq!(line(2120, 1000, Some(2000)), 0.5);
-        assert_eq!(line(2240, 1000, Some(2000)), 0.);
-        assert_eq!(line(2120, 2000, None), 0.5);
-        let now = Instant::now();
-        let mut follow = Follow::default();
-        follow.retarget(1., now);
-        let halfway = follow.sample(now + Duration::from_millis(200)).unwrap();
-        assert!(halfway > 0. && halfway < 1.);
-        follow.retarget(0., now + Duration::from_millis(200));
-        assert_eq!(
-            follow.sample(now + Duration::from_millis(200)),
-            Some(halfway)
-        );
-        assert_eq!(follow.sample(now + Duration::from_millis(600)), Some(0.));
-        assert!(!follow.moving());
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        _: Rectangle,
+        _: Rectangle,
+        _: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        if id == Some(&Id::new(SCROLLER))
+            && self.generation.load(Ordering::Relaxed) == self.expected
+        {
+            state.scroll_to(AbsoluteOffset {
+                x: None,
+                y: Some(self.y),
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::player_ui) struct Geometry {
+    pub current: f32,
+    pub target: f32,
+}
+
+pub(super) fn measure() -> Task<Geometry> {
+    operate(Measure {
+        scroll: None,
+        row: None,
+    })
+}
+
+struct Measure {
+    scroll: Option<(Rectangle, Rectangle, f32)>,
+    row: Option<Rectangle>,
+}
+
+impl Operation<Geometry> for Measure {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Geometry>)) {
+        if self.row.is_none() {
+            operate(self);
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&Id::new(ACTIVE_LINE)) {
+            self.row = Some(bounds);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content: Rectangle,
+        translation: Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        if id == Some(&Id::new(SCROLLER)) {
+            self.scroll = Some((bounds, content, translation.y));
+        }
+    }
+
+    fn finish(&self) -> Outcome<Geometry> {
+        let (Some(row), Some((bounds, content, current))) = (self.row, self.scroll) else {
+            return Outcome::None;
+        };
+        Outcome::Some(Geometry {
+            current,
+            target: (row.center().y - bounds.y - bounds.height * 0.35)
+                .clamp(0., (content.height - bounds.height).max(0.)),
+        })
     }
 }

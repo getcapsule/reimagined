@@ -301,8 +301,8 @@ impl Pane {
         Task::none()
     }
 
-    pub(super) fn backdrop(&self) -> Option<&image::Handle> {
-        self.art.as_ref().map(|art| &art.colors)
+    pub(super) fn tint(&self) -> Option<&page_background::Tint> {
+        self.art.as_ref().map(|art| &art.tint)
     }
     pub(super) fn view(&self, appearance: material::Appearance) -> Element<'_, Msg> {
         let mut content = column![].spacing(9);
@@ -341,12 +341,29 @@ impl Pane {
                 let list = tracks
                     .iter()
                     .enumerate()
-                    .fold(column![].spacing(8), |list, (i, t)| {
-                        list.push(super::context::row(
+                    .fold(column![].spacing(2), |list, (i, t)| {
+                        list.push(super::context::track_row(
                             row![
-                                text((i + 1).to_string()).width(40),
-                                column![text(t.title.as_str()), text(t.artist.as_str()).size(13)]
-                                    .width(Length::Fill),
+                                text((i + 1).to_string())
+                                    .width(30)
+                                    .size(11)
+                                    .font(material::CLOCK)
+                                    .color(material::SECONDARY),
+                                container(
+                                    column![
+                                        text(t.title.as_str())
+                                            .size(14)
+                                            .font(material::HEADING)
+                                            .wrapping(text::Wrapping::None),
+                                        text(t.artist.as_str())
+                                            .size(12)
+                                            .color(material::SECONDARY)
+                                            .wrapping(text::Wrapping::None)
+                                    ]
+                                    .spacing(2)
+                                )
+                                .width(Length::Fill)
+                                .clip(true),
                                 super::dock::control(
                                     super::dock::icon!("playlist-add"),
                                     "Add to playlist",
@@ -354,7 +371,10 @@ impl Pane {
                                     false,
                                     false
                                 )
-                            ],
+                            ]
+                            .align_y(Alignment::Center)
+                            .spacing(10)
+                            .padding([5, 8]),
                             move |point| Msg::TrackMenu(i, point),
                         ))
                     });
@@ -378,7 +398,12 @@ impl Pane {
                     .push(header.push(text(artist).size(28).font(material::HEADING)))
                     .push(text("Albums").size(17).font(material::HEADING));
             } else {
-                content = content.push(text("Library").size(23).font(super::material::HEADING));
+                content = content.push(
+                    text("Library")
+                        .size(30)
+                        .font(material::HEADING)
+                        .line_height(1.12),
+                );
             }
             let root = self.results.as_ref().and_then(|p| p.folder.as_deref());
             let ready = self.db.is_some() && !self.scanning;
@@ -545,7 +570,7 @@ mod tests {
         let mut pane = Pane::default();
         let task = pane.update(Msg::Opened(Ok(db)));
         runtime.block_on(drive(&mut pane, task));
-        assert!(pane.backdrop().is_none());
+        assert!(pane.tint().is_none());
         assert!(pane.covers.get(&album).is_some_and(Option::is_some));
         let revision = pane.revision;
         let _ = pane.update(Msg::AlbumCover(
@@ -556,18 +581,18 @@ mod tests {
         assert!(pane.covers.get(&album).is_some_and(Option::is_some));
         let task = pane.update(Msg::Album(album.clone()));
         runtime.block_on(drive(&mut pane, task));
-        assert!(pane.backdrop().is_some());
+        assert!(pane.tint().is_some());
         assert_eq!(pane.tracks().unwrap().len(), 1);
         let task = pane.update(Msg::Artist(album.artist));
         runtime.block_on(drive(&mut pane, task));
-        assert!(pane.backdrop().is_some());
+        assert!(pane.tint().is_some());
         assert_eq!(pane.albums().len(), 1);
         let old_id = pane.selection_id;
         let late_art = pane.art.clone();
         let task = pane.update(Msg::AllAlbums);
         runtime.block_on(drive(&mut pane, task));
         let _ = pane.update(Msg::Art(old_id, Ok(late_art)));
-        assert!(pane.backdrop().is_none());
+        assert!(pane.tint().is_none());
         assert!(pane.artist.is_none());
         Ok(())
     }

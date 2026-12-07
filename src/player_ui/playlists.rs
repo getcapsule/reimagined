@@ -556,9 +556,15 @@ impl Pane {
                         .color(super::material::SECONDARY),
                 );
             }
-            let mut rows = column![].spacing(6);
+            let mut rows = column![].spacing(2);
             for (i, entry) in contents.entries.iter().enumerate() {
-                let mut label = column![text(entry.track.title())].width(Length::Fill);
+                let mut label = column![
+                    text(entry.track.title())
+                        .size(14)
+                        .font(super::material::HEADING)
+                        .wrapping(text::Wrapping::None)
+                ]
+                .spacing(2);
                 let artist = match &entry.track {
                     SavedTrack::File(t) => t.artist.as_str(),
                     SavedTrack::YouTube(t) => t.artist.as_str(),
@@ -568,8 +574,21 @@ impl Pane {
                     }
                 };
                 if !artist.is_empty() {
-                    label = label.push(text(artist).size(13).color(super::material::SECONDARY));
+                    label = label.push(
+                        text(artist)
+                            .size(12)
+                            .color(super::material::SECONDARY)
+                            .wrapping(text::Wrapping::None),
+                    );
                 }
+                let duration = match &entry.track {
+                    SavedTrack::YouTube(track) => track.duration,
+                    SavedTrack::Imported(track) => track
+                        .metadata
+                        .duration_ms
+                        .map(std::time::Duration::from_millis),
+                    _ => None,
+                };
                 let key = match &entry.track {
                     SavedTrack::File(track) => Some(super::artwork::Key::File(track.path.clone())),
                     SavedTrack::YouTube(track) => {
@@ -596,12 +615,20 @@ impl Pane {
                     )
                     .height(36)
                     .width(36)
-                    .border_radius(super::material::RADIUS)
+                    .border_radius(super::material::INNER_RADIUS)
                     .into(),
                 };
                 let row = row![
                     cover,
-                    label,
+                    iced::widget::container(label)
+                        .width(Length::Fill)
+                        .clip(true),
+                    text(duration.map_or_else(|| "--:--".to_owned(), super::clock))
+                        .size(11)
+                        .font(super::material::CLOCK)
+                        .color(super::material::SECONDARY)
+                        .width(56)
+                        .align_x(iced::alignment::Horizontal::Right),
                     super::dock::control(
                         super::dock::icon!("playlist-add"),
                         "Add to playlist",
@@ -611,9 +638,10 @@ impl Pane {
                     )
                 ]
                 .align_y(Alignment::Center)
-                .spacing(10);
+                .spacing(10)
+                .padding([4, 8]);
                 rows = if ready {
-                    rows.push(super::context::row(
+                    rows.push(super::context::track_row(
                         iced::widget::mouse_area(row).on_double_click(Msg::Play(i)),
                         move |p| Msg::TrackMenu(i, p),
                     ))

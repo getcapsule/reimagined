@@ -1,4 +1,32 @@
 use super::*;
+
+#[test]
+fn manual_scroll_cancels_outstanding_follow_and_restarts_from_viewport() {
+    let mut pane = Pane {
+        open: true,
+        ..Pane::default()
+    };
+    let generation = pane.scrolling.generation();
+    let geometry = motion::Geometry {
+        current: 24.,
+        target: 200.,
+    };
+    let _ = pane.update(Msg::Measured(generation, geometry));
+    assert!(pane.animating());
+    let _ = pane.update(Msg::ManualScroll);
+    let _ = pane.update(Msg::Measured(generation, geometry));
+    assert!(!pane.follow && !pane.animating());
+
+    let _ = pane.update(Msg::Follow(true));
+    let generation = pane.scrolling.generation();
+    let geometry = motion::Geometry {
+        current: 120.,
+        target: 200.,
+    };
+    let _ = pane.update(Msg::Measured(generation, geometry));
+    assert_eq!(pane.scrolling.spring.value(), 120.);
+    assert!(pane.animating());
+}
 use capsule::lyrics::{Cache, Candidate, Provider, ProviderFuture, ProviderId, Service};
 
 #[test]
@@ -306,7 +334,7 @@ fn word_animation_uses_exact_starts_and_rewinds_without_inventing_timing() {
         active_index: Some(0),
         ..Default::default()
     };
-    assert!(!pane.animates_lines());
+    assert!(!pane.animating());
     pane.receiver_state = Some(State::Ready {
         result: capsule::lyrics::ResultLyrics {
             provider: ProviderId::new("fixture").unwrap(),
@@ -321,7 +349,7 @@ fn word_animation_uses_exact_starts_and_rewinds_without_inventing_timing() {
         },
         searching_synced: false,
     });
-    assert!(pane.animates_lines());
+    assert!(!pane.animating());
     pane.open = false;
-    assert!(!pane.animates_lines());
+    assert!(!pane.animating());
 }

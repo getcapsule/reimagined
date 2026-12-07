@@ -89,7 +89,7 @@ fn playlist_scrollbar_stops_above_the_dock() -> anyhow::Result<()> {
             viewports
                 .0
                 .iter()
-                .all(|bounds| bounds.y + bounds.height <= size.height - 96.),
+                .all(|bounds| bounds.y + bounds.height <= size.height - dock::DOCK_INSET),
             "scrollbar stays outside the dock area: {:?}",
             viewports.0
         );
@@ -935,10 +935,10 @@ fn sidebar_and_empty_queue_toggle_through_visible_buttons() -> anyhow::Result<()
     ))
     .expect("test renderer");
     for (x, y, sidebar, queue) in [
-        (22., 16., false, false),
-        (1045., 708., false, true),
-        (1045., 708., false, false),
-        (22., 16., true, false),
+        (134., 33., false, false),
+        (1012., 694., false, true),
+        (1012., 694., false, false),
+        (36., 33., true, false),
     ] {
         let mut ui =
             UserInterface::build(app.view(), WINDOW_SIZE, Default::default(), &mut renderer);
@@ -954,8 +954,10 @@ fn sidebar_and_empty_queue_toggle_through_visible_buttons() -> anyhow::Result<()
             &mut messages,
         );
         drop(ui);
+        messages.retain(|message| !matches!(message, Message::MotionPointer(_, _)));
         assert_eq!(messages.len(), 1, "toggle emits one action");
         let _ = app.update(messages.pop().unwrap());
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
         assert_eq!(app.sidebar_expanded, sidebar);
         assert_eq!(app.queue_is_open(), queue);
     }
@@ -968,11 +970,12 @@ fn sidebar_and_empty_queue_toggle_through_visible_buttons() -> anyhow::Result<()
                 iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             ],
-            mouse::Cursor::Available(iced::Point::new(size.width - 102.5, size.height - 33.)),
+            mouse::Cursor::Available(iced::Point::new(size.width - 138.5, size.height - 46.)),
             &mut renderer,
             &mut clipboard::Null,
             &mut messages,
         );
+        messages.retain(|message| !matches!(message, Message::MotionPointer(_, _)));
         assert!(
             matches!(messages.as_slice(), [Message::ShowLyrics]),
             "the lyrics button fits beside volume and queue at either window width"
@@ -1098,6 +1101,7 @@ fn collapsed_sidebar_keeps_navigation_actions_accessible() -> anyhow::Result<()>
         vec![capsule::audio::OutputDevice::System],
     );
     app.sidebar_expanded = false;
+    app.motion.rail.jump(0.);
     app.screen = Screen::Settings;
     let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
         iced::Font::DEFAULT,
@@ -1106,10 +1110,10 @@ fn collapsed_sidebar_keeps_navigation_actions_accessible() -> anyhow::Result<()>
     ))
     .expect("test renderer");
     for (y, screen) in [
-        (155., Screen::Library),
-        (600., Screen::Audio),
-        (640., Screen::Settings),
-        (115., Screen::Discover),
+        (148., Screen::Library),
+        (584., Screen::Audio),
+        (623., Screen::Settings),
+        (109., Screen::Discover),
     ] {
         let mut ui =
             UserInterface::build(app.view(), WINDOW_SIZE, Default::default(), &mut renderer);
@@ -1125,6 +1129,7 @@ fn collapsed_sidebar_keeps_navigation_actions_accessible() -> anyhow::Result<()>
             &mut messages,
         );
         drop(ui);
+        messages.retain(|message| !matches!(message, Message::MotionPointer(_, _)));
         assert_eq!(
             messages.len(),
             1,
@@ -1169,12 +1174,18 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
             &mut clipboard::Null,
             &mut messages,
         );
+        messages.retain(|message| !matches!(message, Message::MotionPointer(_, _)));
         messages
     };
     for size in [WINDOW_SIZE, iced::Size::new(570., 700.)] {
         app.window_size = size;
-        let x = size.width - 67.5;
-        let messages = click(&app, &mut renderer, iced::Point::new(x, size.height - 33.));
+        let button_x = size.width - 33.5;
+        let x = size.width - 38.;
+        let messages = click(
+            &app,
+            &mut renderer,
+            iced::Point::new(button_x, size.height - 46.),
+        );
         assert_eq!(messages.len(), 1, "speaker opens the popup");
         assert!(
             !messages.iter().any(|m| matches!(m, Message::Volume(_))),
@@ -1186,7 +1197,7 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
         let messages = click(
             &app,
             &mut renderer,
-            iced::Point::new(size.width - 28., size.height - 33.),
+            iced::Point::new(size.width - 68.5, size.height - 46.),
         );
         assert!(
             messages
@@ -1198,12 +1209,16 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
             let _ = app.update(msg);
         }
         assert!(app.queue_is_open() && !app.volume_is_open());
-        let messages = click(&app, &mut renderer, iced::Point::new(x, size.height - 33.));
+        let messages = click(
+            &app,
+            &mut renderer,
+            iced::Point::new(button_x, size.height - 46.),
+        );
         for msg in messages {
             let _ = app.update(msg);
         }
         assert!(app.volume_is_open() && !app.queue_is_open());
-        for (y, high) in [(size.height - 203., true), (size.height - 87., false)] {
+        for (y, high) in [(size.height - 230., true), (size.height - 114., false)] {
             let messages = click(&app, &mut renderer, iced::Point::new(x, y));
             assert!(
                 messages.iter().any(
@@ -1220,17 +1235,17 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
         for (event, y) in [
             (
                 mouse::Event::ButtonPressed(mouse::Button::Left),
-                size.height - 203.,
+                size.height - 230.,
             ),
             (
                 mouse::Event::CursorMoved {
-                    position: iced::Point::new(x, size.height - 87.),
+                    position: iced::Point::new(x, size.height - 114.),
                 },
-                size.height - 87.,
+                size.height - 114.,
             ),
             (
                 mouse::Event::ButtonReleased(mouse::Button::Left),
-                size.height - 87.,
+                size.height - 114.,
             ),
         ] {
             let _ = ui.update(
@@ -1439,4 +1454,138 @@ fn now_playing_cover_scales_with_the_window_and_stays_clear_of_the_queue() {
         }
     }
     assert!(normal > small, "the cover grows with the window");
+}
+
+#[test]
+fn cover_click_moves_artwork_left_and_opens_lyrics_on_the_right() -> anyhow::Result<()> {
+    use iced::{
+        Point, Rectangle,
+        advanced::widget::{Id, Operation},
+    };
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, mouse, renderer::Headless},
+    };
+
+    #[derive(Default)]
+    struct ListeningRoom {
+        cover: Option<Rectangle>,
+        lyrics: Option<Rectangle>,
+        back: Option<Rectangle>,
+        title: Option<Rectangle>,
+        artist: Option<Rectangle>,
+        sidebar_visible: bool,
+    }
+    impl Operation for ListeningRoom {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            if id == Some(&Id::new("now-playing-cover")) {
+                self.cover = Some(bounds);
+            }
+            if id == Some(&Id::new("split-player-back")) {
+                self.back = Some(bounds);
+            }
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text == "Lyrics" {
+                self.lyrics = Some(bounds);
+            }
+            if text == "Stereo check" {
+                self.title = Some(bounds);
+            }
+            if text == "Example Artist" {
+                self.artist = Some(bounds);
+            }
+            self.sidebar_visible |= text == "Browse";
+        }
+    }
+
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    for size in [iced::Size::new(570., 445.), WINDOW_SIZE] {
+        let mut app = App::new(
+            Theme::Dark,
+            Player::new()?,
+            std::iter::empty(),
+            vec![OutputDevice::System],
+        );
+        app.window_size = size;
+        app.queue = [QueueItem::Direct(Source::StereoCheck)]
+            .into_iter()
+            .collect();
+        app.artwork.details = Some(artwork::Details {
+            artist: Some("Example Artist".into()),
+            ..Default::default()
+        });
+        let _ = app.update(Message::ShowPlayer);
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+
+        let click =
+            |app: &mut App, renderer: &mut iced::Renderer, back: bool| -> anyhow::Result<Point> {
+                let mut ui = UserInterface::build(app.view(), size, Default::default(), renderer);
+                let mut layout = ListeningRoom::default();
+                ui.operate(renderer, &mut layout);
+                let center = (if back { layout.back } else { layout.cover })
+                    .ok_or_else(|| anyhow::anyhow!("listening room button missing"))?
+                    .center();
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    &[
+                        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    ],
+                    mouse::Cursor::Available(center),
+                    renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                drop(ui);
+                assert!(matches!(messages.as_slice(), [Message::ToggleSplitPlayer]));
+                let _ = app.update(messages.remove(0));
+                let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+                Ok(center)
+            };
+        let centered = click(&mut app, &mut renderer, false)?;
+        assert!(app.screen == Screen::SplitPlayer);
+        let mut ui = UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+        let mut split = ListeningRoom::default();
+        ui.operate(&renderer, &mut split);
+        let lyrics = split
+            .lyrics
+            .ok_or_else(|| anyhow::anyhow!("lyrics pane missing"))?;
+        assert!(!split.sidebar_visible);
+        let cover_center = split.cover.expect("split cover").center().x;
+        assert!((split.title.expect("split title").center().x - cover_center).abs() < 1.);
+        assert!((split.artist.expect("split artist").center().x - cover_center).abs() < 1.);
+        assert!(
+            split.cover.is_some_and(
+                |cover| cover.center().x < centered.x && cover.x + cover.width < lyrics.x
+            )
+        );
+        drop(ui);
+        let _ = click(&mut app, &mut renderer, true)?;
+        assert!(app.screen == Screen::Player);
+
+        let _ = app.update(Message::ShowLyrics);
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+        assert!(app.screen == Screen::Lyrics);
+        let mut ui = UserInterface::build(app.view(), size, Default::default(), &mut renderer);
+        let mut standalone = ListeningRoom::default();
+        ui.operate(&renderer, &mut standalone);
+        assert!(standalone.lyrics.is_some() && standalone.cover.is_none());
+        drop(ui);
+        let _ = app.update(Message::ToggleSplitPlayer);
+        let _ = app.update(Message::Frame(Instant::now() + Duration::from_secs(1)));
+        let _ = click(&mut app, &mut renderer, true)?;
+        assert!(app.screen == Screen::Lyrics);
+    }
+    Ok(())
 }

@@ -68,6 +68,7 @@ use crate::core::{
 use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
+use std::sync::Arc;
 
 /// A [`wgpu`] graphics renderer for [`iced`].
 ///
@@ -79,6 +80,8 @@ pub struct Renderer {
     default_font: Font,
     default_text_size: Pixels,
     layers: layer::Stack,
+    opacity: f32,
+    faded_paragraphs: Vec<Arc<text::TextBuffer>>,
 
     quad: quad::State,
     triangle: triangle::State,
@@ -96,6 +99,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub fn replace_opacity(&mut self, opacity: f32) -> f32 {
+        std::mem::replace(&mut self.opacity, opacity.clamp(0.0, 1.0))
+    }
+
     pub fn new(
         engine: Engine,
         default_font: Font,
@@ -105,6 +112,8 @@ impl Renderer {
             default_font,
             default_text_size,
             layers: layer::Stack::new(),
+            opacity: 1.0,
+            faded_paragraphs: Vec::new(),
 
             quad: quad::State::new(),
             triangle: triangle::State::new(
@@ -689,15 +698,22 @@ impl core::Renderer for Renderer {
 
     fn fill_quad(
         &mut self,
-        quad: core::renderer::Quad,
+        mut quad: core::renderer::Quad,
         background: impl Into<Background>,
     ) {
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_quad(quad, background.into(), transformation);
+        quad.border.color = quad.border.color.scale_alpha(self.opacity);
+        quad.shadow.color = quad.shadow.color.scale_alpha(self.opacity);
+        layer.draw_quad(
+            quad,
+            background.into().scale_alpha(self.opacity),
+            transformation,
+        );
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.layers.reset(new_bounds);
+        self.faded_paragraphs.clear();
     }
 
     fn allocate_image(
@@ -744,7 +760,24 @@ impl core::text::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
+        let color = color.scale_alpha(self.opacity);
 
+        if let Some(buffer) =
+            text::fade_span_colors(text.buffer(), self.opacity)
+        {
+            let buffer = Arc::new(buffer);
+            layer.draw_text_raw(
+                graphics::text::Raw {
+                    buffer: Arc::downgrade(&buffer),
+                    position,
+                    color,
+                    clip_bounds,
+                },
+                transformation,
+            );
+            self.faded_paragraphs.push(buffer);
+            return;
+        }
         layer.draw_paragraph(
             text,
             position,
@@ -762,7 +795,13 @@ impl core::text::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_editor(editor, position, color, clip_bounds, transformation);
+        layer.draw_editor(
+            editor,
+            position,
+            color.scale_alpha(self.opacity),
+            clip_bounds,
+            transformation,
+        );
     }
 
     fn fill_text(
@@ -773,13 +812,20 @@ impl core::text::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_text(text, position, color, clip_bounds, transformation);
+        layer.draw_text(
+            text,
+            position,
+            color.scale_alpha(self.opacity),
+            clip_bounds,
+            transformation,
+        );
     }
 }
 
 impl graphics::text::Renderer for Renderer {
-    fn fill_raw(&mut self, raw: graphics::text::Raw) {
+    fn fill_raw(&mut self, mut raw: graphics::text::Raw) {
         let (layer, transformation) = self.layers.current_mut();
+        raw.color = raw.color.scale_alpha(self.opacity);
         layer.draw_text_raw(raw, transformation);
     }
 }
@@ -805,11 +851,12 @@ impl core::image::Renderer for Renderer {
 
     fn draw_image(
         &mut self,
-        image: core::Image,
+        mut image: core::Image,
         bounds: Rectangle,
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
+        image.opacity *= self.opacity;
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
 }
@@ -822,11 +869,12 @@ impl core::svg::Renderer for Renderer {
 
     fn draw_svg(
         &mut self,
-        svg: core::Svg,
+        mut svg: core::Svg,
         bounds: Rectangle,
         clip_bounds: Rectangle,
     ) {
         let (layer, transformation) = self.layers.current_mut();
+        svg.opacity *= self.opacity;
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }
 }

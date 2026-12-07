@@ -10,6 +10,7 @@ mod frame;
 mod library;
 mod lyrics;
 mod material;
+mod motion;
 mod playlists;
 mod search;
 mod skeleton;
@@ -25,7 +26,7 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
         iced::theme::Palette {
             background: background::BASE,
             text: material::TEXT,
-            primary: Color::from_rgb8(213, 214, 218),
+            primary: background::FALLBACK_ACCENT,
             success: Color::from_rgb8(124, 205, 165),
             warning: Color::from_rgb8(224, 181, 113),
             danger: Color::from_rgb8(255, 153, 139),
@@ -81,7 +82,6 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
         .run()
 }
 
-const SIDEBAR_CONTROL_WIDTH: u32 = 44;
 const WINDOW_SIZE: Size = Size::new(1080., 740.);
 
 fn load_devices(discover: impl FnOnce() -> Vec<OutputDevice> + Send + 'static) -> Task<Message> {
@@ -153,6 +153,7 @@ impl QueueItem {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 enum Screen {
     Settings,
     Discover,
@@ -161,6 +162,24 @@ enum Screen {
     Library,
     Playlists,
     Lyrics,
+    SplitPlayer,
+}
+
+impl Screen {
+    fn shows_lyrics(self) -> bool {
+        matches!(self, Self::Lyrics | Self::SplitPlayer)
+    }
+
+    const ALL: [Self; 8] = [
+        Self::Settings,
+        Self::Discover,
+        Self::Audio,
+        Self::Player,
+        Self::Library,
+        Self::Playlists,
+        Self::Lyrics,
+        Self::SplitPlayer,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +198,10 @@ struct App {
     playlist_picker: Option<playlists::Pane>,
     picker_revision: u64,
     screen: Screen,
+    split_return: Screen,
     theme: Theme,
+    motion: motion::Motion,
+    ambient: background::Transition,
     player: Player,
     queue: Queue<QueueItem>,
     menu: Option<(iced::Point, Vec<(&'static str, Message)>)>,
@@ -214,6 +236,7 @@ enum Message {
     DevicesLoaded(Vec<OutputDevice>),
     Lyrics(lyrics::Msg),
     ShowLyrics,
+    ToggleSplitPlayer,
     Search(search::Msg),
     ShowDiscover,
     RefreshDiscover,
@@ -267,6 +290,8 @@ enum Message {
     Toggle,
     Stop,
     Tick,
+    Frame(std::time::Instant),
+    MotionPointer(motion::Control, motion::Pointer),
     Scrub(f32),
     Seek,
     Volume(u8),
@@ -274,12 +299,20 @@ enum Message {
 }
 
 impl App {
-    fn backdrop(&self) -> Option<&iced::widget::image::Handle> {
-        if matches!(self.screen, Screen::Library) {
-            self.library.backdrop().or_else(|| self.discover.backdrop())
-        } else {
-            self.discover.backdrop()
+    fn tint(&self) -> Option<&background::Tint> {
+        if self.queue.current().is_some() {
+            return self.artwork.tint.as_ref();
         }
+        if self.screen == Screen::Library
+            && let Some(tint) = self.library.tint()
+        {
+            return Some(tint);
+        }
+        self.discover.tint()
+    }
+
+    fn backdrop(&self) -> Option<&iced::widget::image::Handle> {
+        self.tint().map(|tint| &tint.canvas)
     }
     fn new(
         theme: Theme,
@@ -290,6 +323,8 @@ impl App {
         let preference = Preference::load();
         let mut app = App {
             theme,
+            motion: motion::Motion::default(),
+            ambient: background::Transition::default(),
             player,
             search: Default::default(),
             youtube: Default::default(),
@@ -300,6 +335,7 @@ impl App {
             playlist_picker: None,
             picker_revision: 0,
             screen: Screen::Discover,
+            split_return: Screen::Player,
             queue: paths.map(Source::File).map(QueueItem::Direct).collect(),
             menu: None,
             request_end: 0,
@@ -545,11 +581,100 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::MotionPointer(key, pointer) = message {
+            self.motion.pointer(key, pointer, std::time::Instant::now());
+            return Task::none();
+        }
+        if let Message::Frame(now) = message {
+            let rail_was_moving = self.motion.rail.active();
+            self.motion.step(now);
+            if !self.screen.shows_lyrics()
+                && !self.motion.views[Screen::Lyrics as usize].active()
+                && !self.motion.views[Screen::SplitPlayer as usize].active()
+            {
+                self.lyrics.clear_departing();
+            }
+            let lyrics_reflow = if rail_was_moving && !self.motion.rail.active() {
+                self.lyrics.remeasure();
+                self.sync_lyrics()
+            } else {
+                Task::none()
+            };
+            self.ambient.step(now);
+            self.update_accent();
+            return Task::batch([
+                lyrics_reflow,
+                self.lyrics.frame(now, self.position()).map(Message::Lyrics),
+                if self.screen == Screen::Discover {
+                    self.discover.frame(now)
+                } else {
+                    Task::none()
+                },
+            ]);
+        }
+        if matches!(message, Message::Resize(_)) {
+            self.lyrics.remeasure();
+        }
+        let screen = self.screen;
         let action = self.handle(message);
         let artwork = self.sync_art();
+        let now = std::time::Instant::now();
+        if screen != self.screen {
+            if screen.shows_lyrics() && self.screen.shows_lyrics() {
+                self.lyrics.remeasure();
+            }
+            for (index, spring) in self.motion.views.iter_mut().enumerate() {
+                spring.retarget(
+                    if index == self.screen as usize {
+                        1.
+                    } else {
+                        0.
+                    },
+                    now,
+                );
+            }
+        }
+        self.motion
+            .rail
+            .retarget(if self.sidebar_expanded { 1. } else { 0. }, now);
+        let navigation = self.navigation_index();
+        if let Some(index) = navigation {
+            self.motion.navigation.retarget(f32::from(index), now);
+        }
+        self.motion
+            .navigation_opacity
+            .retarget(if navigation.is_some() { 1. } else { 0. }, now);
+        let accent = self
+            .tint()
+            .map_or(background::FALLBACK_ACCENT, |tint| tint.accent);
+        if !self.artwork.loading() || self.artwork.tint.is_some() {
+            self.motion.set_accent(accent, now);
+            self.ambient.retarget(self.backdrop().cloned(), now);
+        }
         let lyrics = self.sync_lyrics();
         self.publish_presence();
         Task::batch([action, artwork, lyrics])
+    }
+
+    fn update_accent(&mut self) {
+        let accent = self.motion.accent();
+        let mut palette = self.theme.palette();
+        if palette.primary != accent {
+            palette.primary = accent;
+            self.theme = Theme::custom(String::from("Capsule"), palette);
+        }
+    }
+
+    fn navigation_index(&self) -> Option<u8> {
+        if self.search.open {
+            return Some(0);
+        }
+        match self.screen {
+            Screen::Discover => Some(1),
+            Screen::Library => Some(2),
+            Screen::Playlists => Some(3),
+            _ => None,
+        }
     }
 
     fn publish_presence(&self) {
@@ -588,12 +713,23 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         self.poll();
         match message {
+            Message::Frame(_) | Message::MotionPointer(_, _) => {}
             Message::Lyrics(msg) => return self.lyrics.update(msg).map(Message::Lyrics),
             Message::ShowLyrics => {
                 self.screen = if self.screen == Screen::Lyrics {
                     Screen::Player
                 } else {
+                    self.dock_popup = None;
                     Screen::Lyrics
+                }
+            }
+            Message::ToggleSplitPlayer => {
+                self.dock_popup = None;
+                if self.screen == Screen::SplitPlayer {
+                    self.screen = self.split_return;
+                } else {
+                    self.split_return = self.screen;
+                    self.screen = Screen::SplitPlayer;
                 }
             }
             Message::Search(msg) => {
@@ -982,9 +1118,17 @@ impl App {
                 Subscription::none()
             },
         ]);
+        let frames = if self.motion.active()
+            || self.ambient.active()
+            || self.lyrics.animating()
+            || (self.screen == Screen::Discover && self.discover.animating())
+        {
+            iced::window::frames().map(Message::Frame)
+        } else {
+            Subscription::none()
+        };
+        let resize = Subscription::batch([resize, frames]);
         let period = match self.transport {
-            _ if self.lyrics.is_scrolling() => 16,
-            Transport::Playing(_) if self.lyrics.animates_lines() => 16,
             Transport::Opening { .. } | Transport::Playing(_) => 100,
             Transport::Paused(_) => 500,
             _ if self.lyrics.visible() => 250,
@@ -1008,7 +1152,7 @@ impl App {
                     ))
                     .width(iced::Fill)
                     .height(iced::Fill)
-                    .padding(iced::Padding::default().bottom(dock::PLAYER_PILL_HEIGHT + 9.)),
+                    .padding(iced::Padding::default().bottom(dock::DOCK_INSET)),
                 )
                 .push(self.volume_popup());
         }
