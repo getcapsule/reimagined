@@ -100,3 +100,41 @@ fn opus_webm_preserves_both_channels_and_supports_seeking() -> Result<(), AudioE
     assert!(!reader.samples().is_empty());
     Ok(())
 }
+
+#[test]
+fn probe_panics_become_track_errors() {
+    struct FaultyMedia;
+
+    impl std::io::Read for FaultyMedia {
+        fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
+            panic!("test parser boundary");
+        }
+    }
+
+    impl std::io::Seek for FaultyMedia {
+        fn seek(&mut self, _position: std::io::SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    impl super::MediaSource for FaultyMedia {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    impl super::AudioSource for FaultyMedia {
+        fn open_media(&self) -> Result<Box<dyn super::MediaSource>, AudioError> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    assert!(matches!(
+        Reader::open(&FaultyMedia, Duration::ZERO),
+        Err(AudioError::Unsupported("Invalid media container"))
+    ));
+    assert!(Reader::primed(&Source::StereoCheck, Duration::ZERO).is_ok_and(|r| r.is_some()));
+}

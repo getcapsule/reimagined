@@ -344,7 +344,9 @@ fn read_details(path: &Path, side: u32, resolve_duration: bool) -> Details {
             .find_map(|p| thumbnail(p.data(), side, false));
     }
     if resolve_duration && result.duration.is_none_or(|d| d.is_zero()) {
-        result.duration = packet_duration(path);
+        result.duration = std::panic::catch_unwind(|| packet_duration(path))
+            .ok()
+            .flatten();
     }
     if result.art.is_none() {
         result.art = path.parent().and_then(|dir| folder_art(dir, side));

@@ -38,9 +38,16 @@ impl Reader {
             hint.with_extension(extension);
         }
         let stream = MediaSourceStream::new(source.open_media()?, Default::default());
-        let mut format = symphonia::default::get_probe()
-            .format(&hint, stream, &Default::default(), &Default::default())?
-            .format;
+        let mut format = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            symphonia::default::get_probe().format(
+                &hint,
+                stream,
+                &Default::default(),
+                &Default::default(),
+            )
+        }))
+        .map_err(|_| AudioError::Unsupported("Invalid media container"))??
+        .format;
         let mut codecs = CodecRegistry::new();
         symphonia::default::register_enabled_codecs(&mut codecs);
         codecs.register_all::<symphonia_adapter_libopus::OpusDecoder>();
