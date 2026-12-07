@@ -62,7 +62,7 @@ pub fn detect(raw: &str) -> Result<ImportUrl, String> {
         );
     }
     let host = url.host_str().unwrap_or_default();
-    let mut parts: Vec<&str> = url
+    let parts: Vec<&str> = url
         .path()
         .trim_matches('/')
         .split('/')
@@ -81,13 +81,14 @@ pub fn detect(raw: &str) -> Result<ImportUrl, String> {
     };
     let (provider, kind, id, storefront) = match host {
         "open.spotify.com" => {
-            if parts.first().is_some_and(|s| s.starts_with("intl-")) {
-                parts.remove(0);
-            }
-            if parts.len() != 2 {
+            let parts = match parts.as_slice() {
+                [locale, rest @ ..] if locale.starts_with("intl-") => rest,
+                parts => parts,
+            };
+            let [kind, id] = parts else {
                 return Err("Unsupported Spotify link.".into());
-            }
-            let kind = match parts[0] {
+            };
+            let kind = match *kind {
                 "track" => ContentKind::Track,
                 "album" => ContentKind::Album,
                 "playlist" => ContentKind::Playlist,
@@ -95,20 +96,24 @@ pub fn detect(raw: &str) -> Result<ImportUrl, String> {
                 "user" => ContentKind::Profile,
                 _ => return Err("Unsupported Spotify collection.".into()),
             };
-            if !identifier(parts[1]) {
+            if !identifier(id) {
                 return Err("Invalid Spotify ID.".into());
             }
-            (Platform::Spotify, kind, parts[1].to_string(), None)
+            (Platform::Spotify, kind, id.to_string(), None)
         }
         "music.apple.com" => {
-            if parts.len() < 3
-                || parts.len() > 4
-                || parts[0].len() != 2
-                || !parts[0].bytes().all(|b| b.is_ascii_alphabetic())
-            {
+            let (storefront, kind, catalog_id) = match parts.as_slice() {
+                [storefront, kind, id] | [storefront, kind, _, id] => (*storefront, *kind, *id),
+                _ => {
+                    return Err(
+                        "Apple Music links must include a storefront and catalog ID.".into(),
+                    );
+                }
+            };
+            if storefront.len() != 2 || !storefront.bytes().all(|b| b.is_ascii_alphabetic()) {
                 return Err("Apple Music links must include a storefront and catalog ID.".into());
             }
-            let mut kind = match parts[1] {
+            let mut kind = match kind {
                 "song" => ContentKind::Track,
                 "album" => ContentKind::Album,
                 "playlist" => ContentKind::Playlist,
@@ -116,14 +121,15 @@ pub fn detect(raw: &str) -> Result<ImportUrl, String> {
                 "profile" => ContentKind::Profile,
                 _ => return Err("Unsupported Apple Music link.".into()),
             };
-            let mut id = parts.last().unwrap().to_string();
-            if let Some(song) = get_query("i")? {
+            let id = if let Some(song) = get_query("i")? {
                 if kind != ContentKind::Album {
                     return Err("Invalid Apple Music song link.".into());
                 }
                 kind = ContentKind::Track;
-                id = song;
-            }
+                song
+            } else {
+                catalog_id.to_owned()
+            };
             if !identifier(&id) {
                 return Err("Invalid Apple Music ID.".into());
             }
@@ -131,7 +137,7 @@ pub fn detect(raw: &str) -> Result<ImportUrl, String> {
                 Platform::AppleMusic,
                 kind,
                 id,
-                Some(parts[0].to_ascii_lowercase()),
+                Some(storefront.to_ascii_lowercase()),
             )
         }
         "music.youtube.com" | "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be" => {
@@ -196,18 +202,16 @@ pub fn detect(raw: &str) -> Result<ImportUrl, String> {
         Platform::Youtube => match kind {
             ContentKind::Track => format!("https://music.youtube.com/watch?v={id}"),
             ContentKind::Playlist => format!("https://music.youtube.com/playlist?list={id}"),
-            _ => format!(
-                "https://www.youtube.com/{}",
-                if id.starts_with('@') {
-                    id.clone()
-                } else {
-                    format!("channel/{id}")
-                }
-            ),
+            _ => {
+                let prefix = if id.starts_with('@') { "" } else { "channel/" };
+                format!("https://www.youtube.com/{prefix}{id}")
+            }
         },
         Platform::AppleMusic => format!(
             "https://music.apple.com/{}/{}/{}",
-            storefront.as_deref().unwrap(),
+            storefront
+                .as_deref()
+                .ok_or("Apple Music links must include a storefront and catalog ID.")?,
             match kind {
                 ContentKind::Track => "song",
                 ContentKind::Album => "album",

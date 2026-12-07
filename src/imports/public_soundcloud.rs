@@ -193,8 +193,8 @@ async fn discover_client(
     Err("SoundCloud did not expose an anonymous public client. Its page may require JavaScript or block automated access; try again later.".into())
 }
 
-fn api_url(path: &str, client: &str) -> Result<String, String> {
-    let base = url::Url::parse(API).unwrap();
+fn api_url(path: &str, client: &str) -> Result<url::Url, String> {
+    let base = url::Url::parse(API).map_err(|_| "Invalid SoundCloud API URL.")?;
     let mut url = base
         .join(path)
         .map_err(|_| "Invalid SoundCloud pagination URL.")?;
@@ -216,7 +216,7 @@ fn api_url(path: &str, client: &str) -> Result<String, String> {
     url.query_pairs_mut()
         .extend_pairs(pairs)
         .append_pair("client_id", client);
-    Ok(url.into())
+    Ok(url)
 }
 
 pub async fn fetch(
@@ -264,7 +264,7 @@ pub async fn fetch(
         Some(root) => root,
         None => {
             let id = client.as_deref().ok_or("SoundCloud's public page contains no usable metadata. It may require JavaScript, be private, or block automated access.")?;
-            let mut url = url::Url::parse(&api_url("resolve", id)?).unwrap();
+            let mut url = api_url("resolve", id)?;
             url.query_pairs_mut().append_pair("url", &target.url);
             PublicApi
                 .get(Platform::Soundcloud, url.as_str(), None, cancel)
@@ -312,7 +312,7 @@ async fn collect(
         match client
             .get(
                 Platform::Soundcloud,
-                &api_url(&format!("playlists/{id}?representation=full"), key)?,
+                api_url(&format!("playlists/{id}?representation=full"), key)?.as_str(),
                 None,
                 cancel,
             )
@@ -362,7 +362,10 @@ async fn collect(
                 .push("SoundCloud repeated a pagination page; the import is incomplete.".into());
             break;
         }
-        match client.get(Platform::Soundcloud, &url, None, cancel).await {
+        match client
+            .get(Platform::Soundcloud, url.as_str(), None, cancel)
+            .await
+        {
             Ok(page) => {
                 if let Some(entries) = page["collection"]
                     .as_array()
@@ -415,7 +418,10 @@ async fn collect(
         for batch in ids.chunks(50) {
             cancel.check()?;
             let url = api_url(&format!("tracks?ids={}", batch.join(",")), key)?;
-            match client.get(Platform::Soundcloud, &url, None, cancel).await {
+            match client
+                .get(Platform::Soundcloud, url.as_str(), None, cancel)
+                .await
+            {
                 Ok(page) => {
                     if let Some(tracks) = page.as_array().or_else(|| page["collection"].as_array())
                     {
@@ -513,6 +519,7 @@ mod tests {
         assert!(
             !api_url("tracks?client_id=old", "fresh")
                 .unwrap()
+                .as_str()
                 .contains("old")
         );
     }

@@ -245,16 +245,16 @@ impl ResponseMapping {
                     artist,
                     duration_ms,
                     instrumental,
-                    album: string(record, self.album.as_ref())?,
-                    plain: string(record, self.plain.as_ref())?,
-                    synced: string(record, self.synced.as_ref())?,
+                    album: string(record, self.album.as_deref())?,
+                    plain: string(record, self.plain.as_deref())?,
+                    synced: string(record, self.synced.as_deref())?,
                 })
             })
             .collect()
     }
 }
 
-fn string(value: &Value, pointer: Option<&String>) -> Result<Option<String>, Error> {
+fn string(value: &Value, pointer: Option<&str>) -> Result<Option<String>, Error> {
     let Some(value) = pointer
         .and_then(|p| value.pointer(p))
         .filter(|v| !v.is_null())

@@ -202,7 +202,7 @@ fn collection_path(target: &ImportUrl) -> String {
     )
 }
 fn continuation(raw: &str, target: &ImportUrl) -> Result<String, String> {
-    let base = url::Url::parse(API).unwrap();
+    let base = url::Url::parse(API).map_err(|_| "Invalid Apple Music API URL.")?;
     let u = base
         .join(raw)
         .map_err(|_| "Invalid Apple Music continuation.")?;
