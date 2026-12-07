@@ -11,7 +11,10 @@ use reqwest::{
 use std::{
     collections::VecDeque,
     io::{self, Read, Seek, SeekFrom},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 const CHUNK: u64 = 256 * 1024;
@@ -27,9 +30,17 @@ pub(super) struct HttpAudio {
     length: Option<u64>,
     start: u64,
     bytes: Vec<u8>,
+    cancelled: Arc<AtomicBool>,
 }
 impl HttpAudio {
-    pub(super) fn open(id: &VideoId, cache: Arc<StreamCache>) -> Result<Self, AudioError> {
+    pub(super) fn open_cancellable(
+        id: &VideoId,
+        cache: Arc<StreamCache>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self, AudioError> {
+        if cancelled.load(Relaxed) {
+            return Err(AudioError::Disconnected);
+        }
         let youtube::Streams {
             current: stream,
             alternatives,
@@ -49,6 +60,7 @@ impl HttpAudio {
             length: None,
             start: 0,
             bytes: Vec::new(),
+            cancelled,
         };
         source.fill()?;
         Ok(source)
@@ -62,6 +74,12 @@ impl HttpAudio {
     }
     fn request(&mut self) -> io::Result<reqwest::blocking::Response> {
         loop {
+            if self.cancelled.load(Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Playback changed",
+                ));
+            }
             let mut headers = HeaderMap::new();
             for (name, value) in &self.stream.http_headers {
                 headers.insert(
@@ -102,6 +120,12 @@ impl HttpAudio {
             response.status(),
             StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
         ) {
+            if self.cancelled.load(Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Playback changed",
+                ));
+            }
             let format = if self.length.is_some() {
                 self.stream.format_id.as_deref()
             } else {
@@ -248,6 +272,7 @@ mod tests {
             length: None,
             start: 0,
             bytes: Vec::new(),
+            cancelled: Arc::default(),
         };
         source.fill()?;
         assert_eq!(source.byte_len(), Some(total));
@@ -320,6 +345,7 @@ mod tests {
                 length: if opened { Some(4) } else { None },
                 start: 0,
                 bytes: Vec::new(),
+                cancelled: Arc::default(),
             };
             let response = source.request()?;
             assert_eq!(
@@ -386,6 +412,7 @@ mod tests {
             length: None,
             start: 0,
             bytes: Vec::new(),
+            cancelled: Arc::default(),
         };
         source.fill()?;
         server.join().expect("403 server")?;
@@ -411,9 +438,10 @@ mod tests {
         }
         impl AudioSource for CachedSource {
             fn open_media(&self) -> Result<Box<dyn MediaSource>, AudioError> {
-                Ok(Box::new(HttpAudio::open(
+                Ok(Box::new(HttpAudio::open_cancellable(
                     &self.id,
                     Arc::clone(&self.cache),
+                    Arc::default(),
                 )?))
             }
         }

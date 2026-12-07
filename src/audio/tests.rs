@@ -138,3 +138,70 @@ fn probe_panics_become_track_errors() {
     ));
     assert!(Reader::primed(&Source::StereoCheck, Duration::ZERO).is_ok_and(|r| r.is_some()));
 }
+
+#[test]
+fn replacement_starts_while_old_source_is_blocked() -> anyhow::Result<()> {
+    use super::{Event, OutputDevice, Player};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver, Sender},
+    };
+    use std::time::Instant;
+
+    struct Blocked(Sender<Arc<AtomicBool>>, Receiver<()>);
+    impl super::AudioSource for Blocked {
+        fn open_media(&self) -> Result<Box<dyn super::MediaSource>, AudioError> {
+            Err(AudioError::Unsupported("test source"))
+        }
+
+        fn open_cancellable(
+            &self,
+            cancelled: Arc<AtomicBool>,
+        ) -> Result<Box<dyn super::MediaSource>, AudioError> {
+            let _ = self.0.send(cancelled);
+            let _ = self.1.recv_timeout(Duration::from_secs(5));
+            self.open_media()
+        }
+    }
+
+    struct Rejected;
+    impl super::AudioSource for Rejected {
+        fn open_media(&self) -> Result<Box<dyn super::MediaSource>, AudioError> {
+            Err(AudioError::Unsupported("replacement reached decoder"))
+        }
+    }
+
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let player = Player::new()?;
+    let _old = player.open(
+        Blocked(entered, blocked),
+        OutputDevice::System,
+        Duration::ZERO,
+        true,
+        50,
+    )?;
+    let cancelled = started.recv_timeout(Duration::from_secs(2))?;
+    player.stop()?;
+    let new = player.open(Rejected, OutputDevice::System, Duration::ZERO, true, 50)?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(event) = new.poll()? {
+            assert!(matches!(
+                event,
+                Event::Failed(AudioError::Unsupported("replacement reached decoder"))
+            ));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement waited for an obsolete source"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cancelled.load(Relaxed));
+    release.send(())?;
+    Ok(())
+}

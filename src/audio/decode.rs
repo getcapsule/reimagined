@@ -1,5 +1,8 @@
 use super::{AudioError, AudioSource};
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{CODEC_TYPE_OPUS, CodecParameters, CodecRegistry, Decoder},
@@ -24,6 +27,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    #[cfg(test)]
     pub(super) fn primed(
         source: &dyn AudioSource,
         position: Duration,
@@ -32,12 +36,30 @@ impl Reader {
         Ok(reader.read()?.then_some(reader))
     }
 
+    pub(super) fn primed_cancellable(
+        source: &dyn AudioSource,
+        position: Duration,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Option<Self>, AudioError> {
+        let mut reader = Self::open_media(source, position, source.open_cancellable(cancelled)?)?;
+        Ok(reader.read()?.then_some(reader))
+    }
+
+    #[cfg(test)]
     pub(super) fn open(source: &dyn AudioSource, position: Duration) -> Result<Self, AudioError> {
+        Self::open_media(source, position, source.open_media()?)
+    }
+
+    fn open_media(
+        source: &dyn AudioSource,
+        position: Duration,
+        media: Box<dyn super::MediaSource>,
+    ) -> Result<Self, AudioError> {
         let mut hint = Hint::new();
         if let Some(extension) = source.extension() {
             hint.with_extension(extension);
         }
-        let stream = MediaSourceStream::new(source.open_media()?, Default::default());
+        let stream = MediaSourceStream::new(media, Default::default());
         let mut format = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             symphonia::default::get_probe().format(
                 &hint,

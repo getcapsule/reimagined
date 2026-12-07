@@ -2,10 +2,11 @@ use super::MediaSource;
 use std::{
     io::{self, Read, Seek, SeekFrom},
     sync::{
-        Mutex,
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender, SyncSender, TrySendError},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -30,15 +31,25 @@ pub(super) struct ReadAhead {
     start: u64,
     bytes: Vec<u8>,
     failed: Option<(io::ErrorKind, String)>,
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 impl ReadAhead {
-    pub(super) fn new(mut source: Box<dyn MediaSource>) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(super) fn new(source: Box<dyn MediaSource>) -> io::Result<Self> {
+        Self::with_cancellation(source, Arc::default())
+    }
+
+    pub(super) fn with_cancellation(
+        mut source: Box<dyn MediaSource>,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let position = source.stream_position()?;
         let length = source.byte_len();
         let seekable = source.is_seekable();
         let (commands, inbox) = mpsc::channel();
         let (sender, chunks) = mpsc::sync_channel(2);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("capsule-stream-buffer".into())
             .spawn(move || prefetch(source, position, inbox, sender))?;
         Ok(Self {
@@ -51,12 +62,17 @@ impl ReadAhead {
             start: position,
             bytes: Vec::new(),
             failed: None,
+            cancelled,
+            worker: Some(worker),
         })
     }
 }
 impl Drop for ReadAhead {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 impl Read for ReadAhead {
@@ -65,6 +81,12 @@ impl Read for ReadAhead {
             return Ok(0);
         }
         loop {
+            if self.cancelled.load(Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Playback changed",
+                ));
+            }
             if self.position >= self.start && self.position - self.start < self.bytes.len() as u64 {
                 let offset = (self.position - self.start) as usize;
                 let size = out.len().min(self.bytes.len() - offset);
@@ -75,12 +97,21 @@ impl Read for ReadAhead {
             if let Some((kind, message)) = &self.failed {
                 return Err(io::Error::new(*kind, message.clone()));
             }
-            let chunk = self
+            let chunk = match self
                 .chunks
                 .get_mut()
                 .map_err(|_| io::Error::other("Stream buffer failed"))?
-                .recv()
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Stream buffer stopped"))?;
+                .recv_timeout(Duration::from_millis(25))
+            {
+                Ok(chunk) => chunk,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Stream buffer stopped",
+                    ));
+                }
+            };
             if chunk.generation != self.generation {
                 continue;
             }

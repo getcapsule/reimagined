@@ -946,9 +946,11 @@ impl App {
         let position = self.position();
         let duration = self.track_duration(position);
         let elapsed = self.scrub.map(Duration::from_secs_f32).unwrap_or(position);
-        let playing = matches!(self.transport, Transport::Playing(_));
-        let toggle = (item.is_some() && !matches!(self.transport, Transport::Opening { .. }))
-            .then_some(Message::Toggle);
+        let playing = matches!(
+            self.transport,
+            Transport::Playing(_) | Transport::Opening { playing: true, .. }
+        );
+        let toggle = item.is_some().then_some(Message::Toggle);
         let (scrub_hover, scrub_press) = self.motion.sample(Control::Scrubber);
         let seek: Element<'_, Message> = if let Some(total) = duration.filter(|d| {
             !d.is_zero()

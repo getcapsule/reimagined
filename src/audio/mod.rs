@@ -3,6 +3,7 @@ mod decode;
 mod http;
 mod imported;
 mod output;
+mod producer;
 mod readahead;
 mod sequence;
 mod source;
@@ -14,15 +15,16 @@ use decode::Reader;
 pub use imported::ImportedSource;
 use output::Output;
 pub use output::OutputDevice;
-use sequence::{Block, Sequence, Sources};
+use producer::{Decode, DecoderPool, Producer};
+use sequence::Block;
 pub use source::{AudioSource, MediaSource, Source, YouTubeSource};
 use std::{
     cell::Cell,
     collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -133,31 +135,45 @@ impl Playback {
     }
 }
 
-enum Command {
-    Open {
-        sources: Sources,
-        device: OutputDevice,
-        offset: Duration,
-        playing: bool,
-        meters: Arc<Meters>,
-        events: Sender<Event>,
-    },
-    SetPlaying(bool),
+struct Open {
+    sources: sequence::Sources,
+    device: OutputDevice,
+    offset: Duration,
+    playing: bool,
+    meters: Arc<Meters>,
+    events: Sender<Event>,
+}
+
+#[derive(Default)]
+enum Replacement {
+    #[default]
+    Keep,
+    Open(Open),
     Stop,
+}
+
+#[derive(Default)]
+struct Commands {
+    replacement: Replacement,
+    playing: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct Player {
-    commands: Sender<Command>,
+    commands: Arc<Mutex<Commands>>,
+    wake: SyncSender<()>,
 }
 
 impl Player {
     pub fn new() -> Result<Self, AudioError> {
-        let (commands, inbox) = mpsc::channel();
+        let (wake, inbox) = mpsc::sync_channel(1);
+        let commands = Arc::new(Mutex::new(Commands::default()));
+        let shared = commands.clone();
+        let decoders = DecoderPool::new()?;
         thread::Builder::new()
             .name("capsule-audio".into())
-            .spawn(move || worker(inbox))?;
-        Ok(Self { commands })
+            .spawn(move || worker(inbox, &shared, decoders))?;
+        Ok(Self { commands, wake })
     }
 
     pub fn open(
@@ -182,13 +198,16 @@ impl Player {
         let (events, receiver) = mpsc::channel();
         let meters = Arc::new(Meters::default());
         meters.volume.store(volume.min(100), Relaxed);
-        self.send(Command::Open {
-            sources: Box::new(sources.map(|source| Box::new(source) as Box<dyn AudioSource>)),
-            device,
-            offset,
-            playing,
-            meters: Arc::clone(&meters),
-            events,
+        self.send(|commands| {
+            commands.playing = None;
+            commands.replacement = Replacement::Open(Open {
+                sources: Box::new(sources.map(|source| Box::new(source) as Box<dyn AudioSource>)),
+                device,
+                offset,
+                playing,
+                meters: Arc::clone(&meters),
+                events,
+            });
         })?;
         Ok(Playback {
             events: receiver,
@@ -198,22 +217,31 @@ impl Player {
     }
 
     pub fn set_playing(&self, playing: bool) -> Result<(), AudioError> {
-        self.send(Command::SetPlaying(playing))
+        self.send(|commands| commands.playing = Some(playing))
     }
+
     pub fn stop(&self) -> Result<(), AudioError> {
-        self.send(Command::Stop)
+        self.send(|commands| {
+            commands.replacement = Replacement::Stop;
+            commands.playing = None;
+        })
     }
-    fn send(&self, command: Command) -> Result<(), AudioError> {
-        self.commands
-            .send(command)
-            .map_err(|_| AudioError::Disconnected)
+
+    fn send(&self, update: impl FnOnce(&mut Commands)) -> Result<(), AudioError> {
+        let mut commands = self.commands.lock().map_err(|_| AudioError::Disconnected)?;
+        update(&mut commands);
+        match self.wake.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(AudioError::Disconnected),
+        }
     }
 }
 
 struct Session {
-    sequence: Sequence,
+    producer: Producer,
+    device: OutputDevice,
     boundaries: VecDeque<(u64, TrackInfo)>,
-    output: Output,
+    output: Option<Output>,
     pending: Vec<f32>,
     sent: usize,
     ending: Option<Event>,
@@ -221,6 +249,7 @@ struct Session {
     meters: Arc<Meters>,
     events: Sender<Event>,
     playing: bool,
+    started: bool,
 }
 
 enum Progress {
@@ -230,76 +259,60 @@ enum Progress {
 }
 
 impl Session {
-    fn open(
-        sources: Sources,
-        device: &OutputDevice,
-        offset: Duration,
-        meters: Arc<Meters>,
-        events: Sender<Event>,
-    ) -> Result<Option<Self>, AudioError> {
-        let notices = events.clone();
-        let mut readers = sources.enumerate().filter_map(move |(index, source)| {
-            let position = if index == 0 { offset } else { Duration::ZERO };
-            match Reader::primed(source.as_ref(), position) {
-                Err(error @ AudioError::Io(_)) => {
-                    if notices.send(Event::Skipped { index, error }).is_err() {
-                        return Some(Err(AudioError::Disconnected));
-                    }
-                    None
-                }
-                result => Some(result),
-            }
-        });
-        let Some(first) = readers.next() else {
-            return Ok(None);
-        };
-        let Some(reader) = first? else {
-            if readers.next().is_some() {
-                return Err(AudioError::Unsupported(
-                    "Track contains no playable frames at this position",
-                ));
-            }
-            return Ok(None);
-        };
-        let output = Output::new(device, Arc::clone(&meters))?;
-        meters.rate.store(output.rate, Relaxed);
-        let mut sequence = Sequence::new(reader, Box::new(readers), output.rate, output.channels)?;
-        let mut pending = Vec::new();
-        sequence.read(&mut pending)?;
-        let info = sequence.info();
-        if events.send(Event::Ready(info)).is_err() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            sequence,
+    fn open(request: Open, decoders: &DecoderPool) -> Self {
+        let producer = decoders.submit(request.sources, request.offset, request.events.clone());
+        Self {
+            producer,
+            device: request.device,
             boundaries: VecDeque::new(),
-            output,
-            pending,
+            output: None,
+            pending: Vec::new(),
             sent: 0,
             ending: None,
             drain_since: None,
-            meters,
-            events,
-            playing: false,
-        }))
+            meters: request.meters,
+            events: request.events,
+            playing: request.playing,
+            started: false,
+        }
     }
 
     fn set_playing(&mut self, playing: bool) -> Result<(), AudioError> {
-        if playing == self.playing {
-            return Ok(());
-        }
-        if playing {
-            self.sent += self.output.write(&self.pending[self.sent..]);
-            self.output.start()?;
-        } else {
-            self.output.pause()?;
+        self.playing = playing;
+        if !playing
+            && self.started
+            && let Some(output) = &self.output
+        {
+            output.pause()?;
+            self.started = false;
             self.drain_since = None;
         }
-        self.playing = playing;
         Ok(())
     }
 
+    fn prepare(&mut self) -> Result<Progress, AudioError> {
+        match self.producer.blocks.try_recv() {
+            Ok(Decode::Prepared) => {
+                let output = Output::new(&self.device, self.meters.clone())?;
+                self.meters.rate.store(output.rate, Relaxed);
+                self.producer
+                    .format
+                    .try_send((output.rate, output.channels))
+                    .map_err(|_| AudioError::Disconnected)?;
+                self.output = Some(output);
+                Ok(Progress::More)
+            }
+            Ok(Decode::Empty) => Ok(Progress::Finished(Event::Ended)),
+            Ok(Decode::Failed(error)) => Err(error),
+            Err(TryRecvError::Empty) => Ok(Progress::Wait(Duration::from_millis(10))),
+            _ => Err(AudioError::Disconnected),
+        }
+    }
+
     fn pump(&mut self) -> Result<Progress, AudioError> {
+        let Some(output) = &mut self.output else {
+            return self.prepare();
+        };
         if self.meters.device_failed.load(Relaxed) {
             return Err(AudioError::DeviceUnavailable);
         }
@@ -313,15 +326,21 @@ impl Session {
                 let _ = self.events.send(Event::Advanced { frame, info });
             }
         }
-        if !self.playing {
+        if !self.playing && self.producer.ready {
             return Ok(Progress::Wait(Duration::from_millis(500)));
         }
-        self.sent += self.output.write(&self.pending[self.sent..]);
+        if self.playing {
+            self.sent += output.write(&self.pending[self.sent..]);
+            if self.sent > 0 && !self.started {
+                output.start()?;
+                self.started = true;
+            }
+        }
         if self.sent < self.pending.len() {
-            return Ok(Progress::Wait(Duration::from_millis(12)));
+            return Ok(Progress::Wait(Duration::from_millis(10)));
         }
         if self.ending.is_some() {
-            if self.output.drained(&self.meters) {
+            if output.drained(&self.meters) {
                 let drained = self.drain_since.get_or_insert_with(Instant::now);
                 if drained.elapsed() >= Duration::from_millis(self.meters.tail_ms.load(Relaxed))
                     && let Some(end) = self.ending.take()
@@ -331,26 +350,58 @@ impl Session {
             }
             return Ok(Progress::Wait(Duration::from_millis(10)));
         }
-        match self.sequence.read(&mut self.pending)? {
-            Block::Audio => {}
-            Block::Boundary { frame, info } => self.boundaries.push_back((frame, info)),
-            Block::End => self.ending = Some(Event::Ended),
-            Block::NextFailed(error) => self.ending = Some(Event::NextFailed(error)),
+        match self.producer.blocks.try_recv() {
+            Ok(Decode::Ready(info)) => {
+                self.producer.ready = true;
+                let _ = self.events.send(Event::Ready(info));
+            }
+            Ok(Decode::Block(pcm, block)) => {
+                self.producer
+                    .recycle(std::mem::replace(&mut self.pending, pcm));
+                self.sent = 0;
+                match block {
+                    Block::Audio => {}
+                    Block::Boundary { frame, info } => self.boundaries.push_back((frame, info)),
+                    Block::End => self.ending = Some(Event::Ended),
+                    Block::NextFailed(error) => self.ending = Some(Event::NextFailed(error)),
+                }
+            }
+            Ok(Decode::Failed(error)) => return Err(error),
+            Err(TryRecvError::Empty) => return Ok(Progress::Wait(Duration::from_millis(10))),
+            _ => return Err(AudioError::Disconnected),
         }
-        self.sent = 0;
         Ok(Progress::More)
     }
 }
 
-fn worker(inbox: Receiver<Command>) {
+fn worker(inbox: Receiver<()>, commands: &Mutex<Commands>, decoders: DecoderPool) {
     let mut session: Option<Session> = None;
     loop {
-        let command = if let Some(active) = &mut session {
-            let delay = match active.pump() {
+        let Ok(mut commands) = commands.lock() else {
+            break;
+        };
+        let Commands {
+            replacement,
+            playing,
+        } = std::mem::take(&mut *commands);
+        drop(commands);
+        match replacement {
+            Replacement::Keep => {}
+            Replacement::Stop => session = None,
+            Replacement::Open(request) => {
+                drop(session.take());
+                session = Some(Session::open(request, &decoders));
+            }
+        }
+        let wait = if let Some(active) = &mut session {
+            let progress = playing
+                .map_or(Ok(()), |playing| active.set_playing(playing))
+                .and_then(|()| active.pump());
+            match progress {
                 Ok(Progress::More) => Duration::ZERO,
                 Ok(Progress::Wait(delay)) => delay,
-                Ok(Progress::Finished(end)) => {
-                    let _ = active.events.send(end);
+                Ok(Progress::Finished(event)) => {
+                    let _ = active.events.send(event);
                     session = None;
                     continue;
                 }
@@ -359,52 +410,15 @@ fn worker(inbox: Receiver<Command>) {
                     session = None;
                     continue;
                 }
-            };
-            match inbox.recv_timeout(delay) {
-                Ok(command) => command,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            let Ok(command) = inbox.recv() else {
-                break;
-            };
-            command
+            Duration::from_secs(60 * 60)
         };
-        match command {
-            Command::Stop => session = None,
-            Command::Open {
-                sources,
-                device,
-                offset,
-                playing,
-                meters,
-                events,
-            } => {
-                drop(session.take());
-                match Session::open(sources, &device, offset, meters, events.clone()) {
-                    Ok(Some(mut next)) => match next.set_playing(playing) {
-                        Ok(()) => session = Some(next),
-                        Err(error) => {
-                            let _ = events.send(Event::Failed(error));
-                        }
-                    },
-                    Ok(None) => {
-                        let _ = events.send(Event::Ended);
-                    }
-                    Err(error) => {
-                        let _ = events.send(Event::Failed(error));
-                    }
-                }
-            }
-            Command::SetPlaying(playing) => {
-                if let Some(active) = &mut session
-                    && let Err(error) = active.set_playing(playing)
-                {
-                    let _ = active.events.send(Event::Failed(error));
-                    session = None;
-                }
-            }
+        if matches!(
+            inbox.recv_timeout(wait),
+            Err(RecvTimeoutError::Disconnected)
+        ) {
+            break;
         }
     }
 }

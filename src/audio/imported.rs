@@ -5,7 +5,10 @@ use crate::{
 };
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -23,6 +26,13 @@ impl From<ImportedTrack> for ImportedSource {
 }
 impl AudioSource for ImportedSource {
     fn open_media(&self) -> Result<Box<dyn MediaSource>, AudioError> {
+        self.open_cancellable(Arc::default())
+    }
+
+    fn open_cancellable(
+        &self,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Box<dyn MediaSource>, AudioError> {
         let cached = self
             .resolved
             .lock()
@@ -55,7 +65,10 @@ impl AudioSource for ImportedSource {
                 Some(source.clone());
             source
         };
-        Source::YouTube(source).open_media()
+        if cancelled.load(Relaxed) {
+            return Err(AudioError::Disconnected);
+        }
+        Source::YouTube(source).open_cancellable(cancelled)
     }
 }
 

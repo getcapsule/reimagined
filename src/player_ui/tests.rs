@@ -499,9 +499,28 @@ fn saved_playlist_reopens_and_plays_in_edited_order() -> anyhow::Result<()> {
         Message::Library(library::Msg::Album(albums[1].clone())),
     );
     let track = app.library.tracks().unwrap()[0].clone();
-    send(&mut app, Message::SaveTrack(SavedTrack::File(track)));
+    let _ = app.update(Message::SaveTrack(SavedTrack::File(track)));
+    let revision = app.picker_revision;
+    let store = Store::open(&data)?;
+    send(
+        &mut app,
+        Message::PlaylistPicker(
+            revision,
+            playlists::Msg::Listed(Ok((store.clone(), store.list()?))),
+        ),
+    );
+    send(
+        &mut app,
+        Message::PlaylistPicker(revision, playlists::Msg::Select(id)),
+    );
+    send(&mut app, Message::ClosePlaylistPicker);
     send(&mut app, Message::Playlists(playlists::Msg::Select(id)));
-    let entry = app.playlists.contents().unwrap().entries[2].id;
+    let entry = app
+        .playlists
+        .contents()
+        .and_then(|list| list.entries.get(2))
+        .ok_or_else(|| anyhow::anyhow!("the playlist picker did not add the third track"))?
+        .id;
     for _ in 0..2 {
         send(
             &mut app,

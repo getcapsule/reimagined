@@ -1024,7 +1024,16 @@ impl App {
                             Err(e) => self.fail(e),
                         }
                     }
-                    other @ Transport::Opening { .. } => self.transport = other,
+                    Transport::Opening { playback, playing } => {
+                        if let Err(error) = self.player.set_playing(!playing) {
+                            self.fail(error);
+                        } else {
+                            self.transport = Transport::Opening {
+                                playback,
+                                playing: !playing,
+                            };
+                        }
+                    }
                     Transport::Ended(_) => {
                         self.queue.select(0);
                         self.info = None;

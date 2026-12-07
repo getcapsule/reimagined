@@ -4,13 +4,20 @@ use std::{
     fs::File,
     io::{self, Cursor},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 pub use symphonia::core::io::MediaSource;
 
 pub trait AudioSource: Send {
     fn open_media(&self) -> Result<Box<dyn MediaSource>, AudioError>;
+    fn open_cancellable(
+        &self,
+        _cancelled: Arc<AtomicBool>,
+    ) -> Result<Box<dyn MediaSource>, AudioError> {
+        self.open_media()
+    }
+
     fn extension(&self) -> Option<&str> {
         None
     }
@@ -46,11 +53,23 @@ impl std::ops::Deref for YouTubeSource {
 
 impl AudioSource for Source {
     fn open_media(&self) -> Result<Box<dyn MediaSource>, AudioError> {
+        self.open_cancellable(Arc::default())
+    }
+
+    fn open_cancellable(
+        &self,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Box<dyn MediaSource>, AudioError> {
         match self {
-            Self::YouTube(track) => Ok(Box::new(super::readahead::ReadAhead::new(Box::new(
-                super::http::HttpAudio::open(&track.id, Arc::clone(&track.cache))?,
-            ))?)),
-            Self::Imported(track) => track.open_media(),
+            Self::YouTube(track) => Ok(Box::new(super::readahead::ReadAhead::with_cancellation(
+                Box::new(super::http::HttpAudio::open_cancellable(
+                    &track.id,
+                    Arc::clone(&track.cache),
+                    cancelled.clone(),
+                )?),
+                cancelled,
+            )?)),
+            Self::Imported(track) => track.open_cancellable(cancelled),
             Self::File(path) => Ok(Box::new(File::open(path)?)),
             Self::StereoCheck => Ok(Box::new(Cursor::new(
                 &include_bytes!("../../assets/stereo-check.wav")[..],
