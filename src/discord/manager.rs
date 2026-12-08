@@ -111,7 +111,7 @@ struct Session<T> {
     transport: T,
     enabled: bool,
     connected: bool,
-    pending: Option<NowPlaying>,
+    pending: Option<Snapshot>,
     dirty: bool,
     last_sent: Instant,
     backoff: Duration,
@@ -132,7 +132,7 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    fn publish(&mut self, next: Option<NowPlaying>) {
+    fn publish(&mut self, next: Option<Snapshot>) {
         if differs(self.pending.as_ref(), next.as_ref()) {
             self.dirty = true;
             self.pending = next;
@@ -193,7 +193,12 @@ impl<T: Transport> Session<T> {
         }
         if self.dirty {
             let applied = match &self.pending {
-                Some(now) => self.transport.set(activity(now, wall)),
+                Some(snapshot) => {
+                    let observed_at = wall
+                        .checked_sub(clock.saturating_duration_since(snapshot.observed))
+                        .unwrap_or(wall);
+                    self.transport.set(activity(&snapshot.now, observed_at))
+                }
                 None => self.transport.clear(),
             };
             if applied.is_err() {
@@ -222,20 +227,35 @@ impl<T: Transport> Session<T> {
     }
 }
 
-fn differs(previous: Option<&NowPlaying>, next: Option<&NowPlaying>) -> bool {
+#[derive(Clone)]
+struct Snapshot {
+    now: NowPlaying,
+    observed: Instant,
+}
+
+fn differs(previous: Option<&Snapshot>, next: Option<&Snapshot>) -> bool {
     let (Some(previous), Some(next)) = (previous, next) else {
         return previous.is_some() != next.is_some();
     };
-    if previous.track != next.track || previous.duration != next.duration {
+    if previous.now.track != next.now.track
+        || previous.now.duration != next.now.duration
+        || previous.now.state.playing() != next.now.state.playing()
+    {
         return true;
     }
-    previous.state.position().abs_diff(next.state.position()) >= PROGRESS_THRESHOLD
+    let elapsed = next.observed.saturating_duration_since(previous.observed);
+    let expected = if previous.now.state.playing() {
+        previous.now.state.position().saturating_add(elapsed)
+    } else {
+        previous.now.state.position()
+    };
+    expected.abs_diff(next.now.state.position()) >= PROGRESS_THRESHOLD
 }
 
 #[derive(Default)]
 struct Desired {
     enabled: bool,
-    now: Option<NowPlaying>,
+    now: Option<Snapshot>,
     shutdown: bool,
 }
 
@@ -298,7 +318,12 @@ impl DiscordPresence {
 
     pub fn publish(&self, now: Option<NowPlaying>) {
         self.update(|desired| {
-            let now = now.filter(|now| desired.enabled && now.state.playing());
+            let now = now
+                .filter(|now| desired.enabled && now.state.playing())
+                .map(|now| Snapshot {
+                    now,
+                    observed: Instant::now(),
+                });
             if !differs(desired.now.as_ref(), now.as_ref()) {
                 return false;
             }
@@ -417,11 +442,17 @@ mod tests {
         let mut track = song(Duration::from_secs(10));
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(track.clone()));
+        session.publish(Some(Snapshot {
+            now: track.clone(),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
-        let cover = "https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg";
+        let cover = "https://is1-ssl.mzstatic.com/album/600x600bb.jpg";
         track.track.artwork = Some(cover.into());
-        session.publish(Some(track));
+        session.publish(Some(Snapshot {
+            now: track,
+            observed: now + Duration::from_secs(1),
+        }));
         session.service(now + Duration::from_secs(1), SystemTime::now());
         assert_eq!(session.transport.activities.len(), 2);
         assert_eq!(
@@ -434,36 +465,68 @@ mod tests {
     fn connects_automatically_and_publishes_the_current_track_once() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
         assert_eq!(session.transport.connects, 1);
         assert_eq!(session.transport.activities.len(), 1);
         let value = &session.transport.activities[0];
         assert_eq!(value["details"], "Weird Fishes");
-        assert_eq!(value["assets"]["large_image"], "capsule");
+        assert!(value.get("assets").is_none());
         assert_eq!(value["buttons"][0]["label"], "Get capsule");
     }
 
     #[test]
-    fn normal_progress_does_not_republish_but_seeking_does() {
+    fn normal_progress_keeps_the_connection_and_the_original_timestamps() {
         let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
-        session.service(now, SystemTime::now());
-        session.publish(Some(song(Duration::from_millis(10_400))));
-        session.service(now + Duration::from_millis(400), SystemTime::now());
-        assert_eq!(session.transport.activities.len(), 1);
-        session.publish(Some(song(Duration::from_secs(90))));
-        session.service(now + Duration::from_secs(1), SystemTime::now());
-        assert_eq!(session.transport.activities.len(), 2);
-        assert!(session.transport.activities[1].get("timestamps").is_some());
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
+        session.service(now, wall);
+
+        for seconds in 1..=60 {
+            let elapsed = Duration::from_secs(seconds);
+            session.publish(Some(Snapshot {
+                now: song(Duration::from_secs(10 + seconds)),
+                observed: now + elapsed,
+            }));
+            session.service(now + elapsed, wall + elapsed);
+        }
+
+        assert_eq!(session.transport.connects, 1);
+        assert_eq!(session.transport.closes, 0);
+        assert_eq!(session.transport.activities.len(), 4);
+        for value in &session.transport.activities {
+            assert_eq!(value["timestamps"]["start"], 990_000);
+            assert_eq!(value["timestamps"]["end"], 1_190_000);
+        }
+
+        let elapsed = Duration::from_secs(61);
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(90)),
+            observed: now + elapsed,
+        }));
+        session.service(now + elapsed, wall + elapsed);
+        assert_eq!(session.transport.activities.len(), 5);
+        assert_eq!(
+            session.transport.activities[4]["timestamps"]["start"],
+            971_000
+        );
     }
 
     #[test]
     fn pausing_clears_closes_and_stays_idle_until_playback_resumes() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
         session.publish(None);
         assert_eq!(
@@ -474,7 +537,10 @@ mod tests {
         assert_eq!(session.transport.closes, 1);
         session.service(now + Duration::from_secs(120), SystemTime::now());
         assert_eq!(session.transport.connects, 1);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now + Duration::from_secs(121),
+        }));
         session.service(now + Duration::from_secs(121), SystemTime::now());
         assert_eq!(session.transport.connects, 2);
         assert_eq!(session.transport.activities.len(), 2);
@@ -484,10 +550,16 @@ mod tests {
     fn reconnection_restores_the_current_track_after_discord_restarts() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
         session.transport.fail_set = true;
-        session.publish(Some(song(Duration::from_secs(30))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(30)),
+            observed: now + Duration::from_secs(1),
+        }));
         let wait = session.service(now + Duration::from_secs(1), SystemTime::now());
         assert!(!session.connected);
         assert_eq!(session.transport.closes, 1);
@@ -504,7 +576,10 @@ mod tests {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
         session.transport.fail_connect = true;
-        session.publish(Some(song(Duration::ZERO)));
+        session.publish(Some(Snapshot {
+            now: song(Duration::ZERO),
+            observed: now,
+        }));
         let mut clock = now;
         let mut waits = Vec::new();
         for _ in 0..7 {
@@ -530,7 +605,10 @@ mod tests {
     fn disabling_clears_the_activity_and_stops_reconnecting() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
         session.set_enabled(false, now);
         assert_eq!(session.transport.clears, 1);
@@ -550,7 +628,10 @@ mod tests {
     fn track_completion_clears_the_activity() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
         session.publish(None);
         session.service(now + Duration::from_secs(1), SystemTime::now());
@@ -562,7 +643,10 @@ mod tests {
     fn shutdown_clears_the_activity_and_releases_the_connection() {
         let now = Instant::now();
         let mut session = Session::new(Fake::default(), true, now);
-        session.publish(Some(song(Duration::from_secs(10))));
+        session.publish(Some(Snapshot {
+            now: song(Duration::from_secs(10)),
+            observed: now,
+        }));
         session.service(now, SystemTime::now());
         session.shutdown();
         assert_eq!(session.transport.clears, 1);

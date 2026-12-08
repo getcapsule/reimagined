@@ -4,10 +4,8 @@ use discord_rich_presence::activity::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CAPSULE_URL: &str = "https://github.com/getcapsule/reimagined/releases";
-const FALLBACK_ARTWORK: &str = "capsule";
 const MAX_TEXT: usize = 128;
 const MAX_URL: usize = 512;
-const YOUTUBE_THUMBNAILS: [&str; 2] = ["https://i.ytimg.com/vi/", "https://img.youtube.com/vi/"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackPresence {
     pub title: String,
@@ -53,21 +51,24 @@ pub fn activity(now: &NowPlaying, at: SystemTime) -> Activity<'static> {
             let album = album.as_str();
             !album.is_empty() && album != artist.as_str() && album != title.as_str()
         });
-    let artwork = artwork_url(now.track.artwork.as_deref());
-    let mut assets = Assets::new().large_image(artwork);
-    if let Some(album) = album {
-        assets = assets.large_text(album);
-    }
-    Activity::new()
+    let activity = Activity::new()
         .activity_type(ActivityType::Listening)
         // Discord's status text defaults to the application name; showing the state
         // field puts the artist in the member list, the way Spotify does.
         .status_display_type(StatusDisplayType::State)
         .details(title)
         .state(state_line(now, &artist))
-        .assets(assets)
         .buttons(vec![Button::new("Get capsule", CAPSULE_URL)])
-        .timestamps(timestamps(now, at))
+        .timestamps(timestamps(now, at));
+    if let Some(artwork) = artwork_url(now.track.artwork.as_deref()) {
+        let mut assets = Assets::new().large_image(artwork.to_owned());
+        if let Some(album) = album {
+            assets = assets.large_text(album);
+        }
+        activity.assets(assets)
+    } else {
+        activity
+    }
 }
 
 fn state_line(now: &NowPlaying, artist: &str) -> String {
@@ -95,20 +96,8 @@ fn clock(duration: Duration) -> String {
     }
 }
 
-fn artwork_url(source: Option<&str>) -> String {
-    source
-        .filter(|url| url.len() <= MAX_URL)
-        .and_then(|url| {
-            YOUTUBE_THUMBNAILS
-                .iter()
-                .find_map(|prefix| url.strip_prefix(prefix))
-        })
-        .and_then(|path| path.split_once('/'))
-        .and_then(|(id, _)| crate::providers::youtube::VideoId::try_from(id.to_owned()).ok())
-        .map_or_else(
-            || FALLBACK_ARTWORK.to_owned(),
-            |id| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id.as_str()),
-        )
+fn artwork_url(source: Option<&str>) -> Option<&str> {
+    source.filter(|url| url.len() <= MAX_URL && crate::providers::album_art::is_public_url(url))
 }
 
 fn timestamps(now: &NowPlaying, at: SystemTime) -> Timestamps {
@@ -154,7 +143,7 @@ mod tests {
             title: "Weird Fishes".into(),
             artist: "Radiohead".into(),
             album: Some("In Rainbows".into()),
-            artwork: Some("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg".into()),
+            artwork: Some("https://lh3.googleusercontent.com/album=w512-h512".into()),
         }
     }
 
@@ -186,7 +175,7 @@ mod tests {
         assert_eq!(value["state"], json!("Radiohead"));
         assert_eq!(
             value["assets"]["large_image"],
-            json!("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg")
+            json!("https://lh3.googleusercontent.com/album=w512-h512")
         );
         assert_eq!(value["assets"]["large_text"], json!("In Rainbows"));
         assert_eq!(
@@ -295,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_artwork_falls_back_to_the_application_asset() {
+    fn missing_artwork_omits_the_image_asset() {
         let mut song = track();
         song.artwork = Some("file:///music/cover.jpg".into());
         let now = NowPlaying {
@@ -306,7 +295,7 @@ mod tests {
             duration: None,
         };
         let value = encode(&now, at(10));
-        assert_eq!(value["assets"]["large_image"], json!(FALLBACK_ARTWORK));
+        assert!(value.get("assets").is_none());
         assert_eq!(
             value["timestamps"],
             json!({ "start": 10_000 }),
@@ -385,17 +374,24 @@ mod tests {
     }
 
     #[test]
-    fn artwork_stays_on_the_provider() {
+    fn artwork_uses_album_art_and_rejects_video_thumbnails() {
+        let album = "https://lh3.googleusercontent.com/album=w512-h512";
+        assert_eq!(artwork_url(Some(album)), Some(album));
+        let catalog_album = "https://is1-ssl.mzstatic.com/album/600x600bb.jpg";
+        assert_eq!(artwork_url(Some(catalog_album)), Some(catalog_album));
+        assert_eq!(
+            artwork_url(Some(
+                "https://lh3.googleusercontent.com.other.example/cover.jpg"
+            )),
+            None,
+        );
         assert_eq!(
             artwork_url(Some(
                 "https://img.youtube.com/vi/V_Ydoe4Q-Gg/sddefault.jpg?sqp=abc"
             )),
-            "https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg",
+            None,
         );
-        assert_eq!(
-            artwork_url(Some("https://other.example/cover.jpg")),
-            FALLBACK_ARTWORK,
-        );
+        assert_eq!(artwork_url(Some("https://other.example/cover.jpg")), None,);
     }
 
     #[test]

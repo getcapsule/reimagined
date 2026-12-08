@@ -1334,7 +1334,9 @@ fn presence_snapshot_excludes_imported_tracks() {
             },
         };
         let item = QueueItem::Direct(Source::Imported(track.into()));
-        assert!(presence_snapshot(&item, Duration::ZERO, None).is_none());
+        assert!(
+            presence_snapshot(&item, &artwork::Artwork::default(), Duration::ZERO, None).is_none()
+        );
     }
 }
 
@@ -1344,12 +1346,16 @@ fn presence_snapshot_uses_youtube_metadata_and_direct_artwork() {
         id: "V_Ydoe4Q-Gg".to_owned().try_into().expect("video id"),
         title: "Video title".into(),
         artist: "Uploader".into(),
-        thumbnail: None,
+        thumbnail: Some("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg".into()),
         duration: Some(Duration::from_secs(200)),
     };
+    let mut artwork = artwork::Artwork::default();
+    let _ = artwork.sync(Some(artwork::Request::YouTube(&track)));
+    let key = artwork::Key::YouTube(track.id.clone());
     let item = QueueItem::Direct(Source::YouTube(track.into()));
     let now = presence_snapshot(
         &item,
+        &artwork::Artwork::default(),
         Duration::from_secs(20),
         Some(Duration::from_secs(200)),
     )
@@ -1357,10 +1363,7 @@ fn presence_snapshot_uses_youtube_metadata_and_direct_artwork() {
     assert_eq!(now.track.title, "Video title");
     assert_eq!(now.track.artist, "Uploader");
     assert_eq!(now.track.album.as_deref(), None);
-    assert_eq!(
-        now.track.artwork.as_deref(),
-        Some("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg")
-    );
+    assert!(now.track.artwork.is_none());
     assert_eq!(
         now.state,
         PlaybackState::Playing {
@@ -1368,12 +1371,25 @@ fn presence_snapshot_uses_youtube_metadata_and_direct_artwork() {
         }
     );
     assert_eq!(now.duration, Some(Duration::from_secs(200)));
+    let url = "https://lh3.googleusercontent.com/album=w512-h512";
+    artwork.received(
+        &key,
+        Ok(artwork::Details {
+            art: Some(artwork::Sleeve {
+                cover: iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
+                source_url: Some(url.into()),
+            }),
+            ..Default::default()
+        }),
+    );
+    let now = presence_snapshot(&item, &artwork, Duration::ZERO, None).unwrap();
+    assert_eq!(now.track.artwork.as_deref(), Some(url));
 }
 
 #[test]
 fn presence_snapshot_excludes_local_tracks() {
     let item = QueueItem::Direct(Source::File(PathBuf::from("track.flac")));
-    assert!(presence_snapshot(&item, Duration::ZERO, None).is_none());
+    assert!(presence_snapshot(&item, &artwork::Artwork::default(), Duration::ZERO, None).is_none());
 }
 
 #[test]

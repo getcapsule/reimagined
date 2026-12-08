@@ -689,7 +689,7 @@ impl App {
             return None;
         }
         let position = self.position();
-        presence_snapshot(item, position, self.track_duration(position))
+        presence_snapshot(item, &self.artwork, position, self.track_duration(position))
     }
 
     fn set_appearance(&mut self, next: material::Appearance) -> Task<Message> {
@@ -1226,6 +1226,7 @@ fn clock(duration: Duration) -> String {
 
 fn presence_snapshot(
     item: &QueueItem,
+    artwork: &artwork::Artwork,
     position: Duration,
     duration: Option<Duration>,
 ) -> Option<NowPlaying> {
@@ -1237,10 +1238,7 @@ fn presence_snapshot(
             title: track.title.clone(),
             artist: track.artist.clone(),
             album: None,
-            artwork: Some(format!(
-                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
-                track.id.as_str()
-            )),
+            artwork: artwork.youtube_cover_url(&track.id).map(str::to_owned),
         },
         state: PlaybackState::Playing { position },
         duration,

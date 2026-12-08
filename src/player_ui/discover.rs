@@ -785,6 +785,7 @@ mod tests {
             Ok(artwork::Details {
                 art: Some(artwork::Sleeve {
                     cover: image::Handle::from_rgba(1, 1, pixel),
+                    source_url: None,
                 }),
                 ..Default::default()
             })

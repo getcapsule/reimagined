@@ -1,4 +1,5 @@
 use super::{Message, background};
+use capsule::providers::album_art;
 use iced::{Task, widget::image::Handle};
 use lofty::{
     file::AudioFile,
@@ -15,6 +16,7 @@ use std::{
 #[derive(Debug, Clone)]
 pub(super) struct Sleeve {
     pub cover: Handle,
+    pub source_url: Option<String>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -46,6 +48,16 @@ pub(super) struct Artwork {
     pub error: Option<String>,
 }
 impl Artwork {
+    pub(super) fn youtube_cover_url(
+        &self,
+        id: &capsule::providers::youtube::VideoId,
+    ) -> Option<&str> {
+        if !matches!(&self.key, Some(Key::YouTube(current)) if current == id) {
+            return None;
+        }
+        self.details.as_ref()?.art.as_ref()?.source_url.as_deref()
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.pending
     }
@@ -83,6 +95,9 @@ impl Artwork {
         self.pending = true;
         Task::perform(
             async move {
+                if let Some(track) = remote {
+                    return (key, youtube_details(track).await);
+                }
                 if let Some(track) = imported.as_mut() {
                     match capsule::imports::artwork_url(
                         track,
@@ -109,19 +124,13 @@ impl Artwork {
                             artist: Some(metadata.artists.join(" & ")),
                             album: metadata.album,
                             duration: metadata.duration_ms.map(std::time::Duration::from_millis),
-                            art: art.map(|cover| Sleeve { cover }),
+                            art: art.map(|cover| Sleeve {
+                                cover,
+                                source_url: None,
+                            }),
                         });
                     }
-                    if let Some(track) = remote {
-                        let art = youtube_cover(&track, 512)?;
-                        Ok(Details {
-                            title: Some(track.title),
-                            artist: Some(track.artist),
-                            album: None,
-                            duration: track.duration,
-                            art: art.map(|cover| Sleeve { cover }),
-                        })
-                    } else if let Key::File(path) = job_key {
+                    if let Key::File(path) = job_key {
                         Ok(read(&path))
                     } else {
                         Ok(Details::default())
@@ -152,22 +161,82 @@ impl Artwork {
     }
 }
 
+async fn youtube_details(track: capsule::providers::youtube::Track) -> Result<Details, String> {
+    let native_url = if track
+        .thumbnail
+        .as_deref()
+        .is_some_and(capsule::providers::youtube::is_album_cover_url)
+    {
+        None
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            capsule::providers::youtube::album_cover(&track.id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    };
+
+    let (track, mut art) = tokio::task::spawn_blocking(move || {
+        let art = youtube_sleeve(&track, native_url.as_deref(), 512);
+        (track, art)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    if !matches!(&art, Ok(Some(sleeve)) if sleeve.source_url.is_some())
+        && let Some(url) = album_art::catalog_cover(&track).await
+        && let Ok(Some(cover)) = tokio::task::spawn_blocking(move || catalog_sleeve(&url)).await
+    {
+        art = Ok(Some(cover));
+    }
+
+    Ok(Details {
+        title: Some(track.title),
+        artist: Some(track.artist),
+        duration: track.duration,
+        art: art?,
+        ..Details::default()
+    })
+}
+
+fn catalog_sleeve(url: &str) -> Option<Sleeve> {
+    let larger = album_art::larger_catalog_url(url);
+    larger.as_deref().into_iter().chain([url]).find_map(|url| {
+        remote_sleeve(url, 512)
+            .ok()
+            .flatten()
+            .filter(|sleeve| sleeve.source_url.is_some())
+    })
+}
+
 pub(super) fn youtube_cover(
     track: &capsule::providers::youtube::Track,
     side: u32,
 ) -> Result<Option<Handle>, String> {
-    if let Some(url) = &track.thumbnail
-        && let Ok(Some(cover)) = remote_cover(url, side)
-    {
-        return Ok(Some(cover));
+    Ok(youtube_sleeve(track, None, side)?.map(|art| art.cover))
+}
+
+fn youtube_sleeve(
+    track: &capsule::providers::youtube::Track,
+    album_cover: Option<&str>,
+    side: u32,
+) -> Result<Option<Sleeve>, String> {
+    for url in album_cover.into_iter().chain(track.thumbnail.as_deref()) {
+        if let Ok(Some(art)) = remote_sleeve(url, side) {
+            return Ok(Some(art));
+        }
     }
-    remote_cover(
-        &format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track.id.as_str()),
-        side,
-    )
+    remote_sleeve(&track.id.thumbnail_url(), side)
 }
 
 pub(super) fn remote_cover(url: &str, side: u32) -> Result<Option<Handle>, String> {
+    Ok(remote_sleeve(url, side)?.map(|art| art.cover))
+}
+
+fn remote_sleeve(url: &str, side: u32) -> Result<Option<Sleeve>, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .build()
@@ -182,7 +251,8 @@ pub(super) fn remote_cover(url: &str, side: u32) -> Result<Option<Handle>, Strin
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    Ok(thumbnail(&bytes, side, true).map(|s| s.cover))
+    let album_url = album_art::is_public_url(url).then_some(url);
+    Ok(decode_sleeve(&bytes, side, true, album_url))
 }
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
@@ -190,6 +260,15 @@ const MAX_BYTES: usize = 12 * 1024 * 1024;
 /// Remote frames are cropped from letterboxed sources, so baked-in bars and
 /// side padding have to go before the square crop.
 fn thumbnail(bytes: &[u8], side: u32, letterboxed: bool) -> Option<Sleeve> {
+    decode_sleeve(bytes, side, letterboxed, None)
+}
+
+fn decode_sleeve(
+    bytes: &[u8],
+    side: u32,
+    letterboxed: bool,
+    album_url: Option<&str>,
+) -> Option<Sleeve> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -202,8 +281,9 @@ fn thumbnail(bytes: &[u8], side: u32, letterboxed: bool) -> Option<Sleeve> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_000_000 {
         return None;
     }
+    let album_url = album_url.filter(|_| w == h);
     let source = reader()?.decode().ok()?;
-    let source = if letterboxed {
+    let source = if letterboxed && album_url.is_none() {
         image::DynamicImage::ImageRgba8(trim_letterbox(source.into_rgba8()))
     } else {
         source
@@ -212,6 +292,7 @@ fn thumbnail(bytes: &[u8], side: u32, letterboxed: bool) -> Option<Sleeve> {
     let rgba = thumb.into_rgba8();
     Some(Sleeve {
         cover: Handle::from_rgba(side, side, rgba.into_raw()),
+        source_url: album_url.map(str::to_owned),
     })
 }
 
@@ -405,6 +486,20 @@ mod tests {
 #[cfg(test)]
 mod youtube_art_tests {
     use super::*;
+
+    #[test]
+    fn only_square_source_images_get_an_album_url() -> image::ImageResult<()> {
+        let url = "https://lh3.googleusercontent.com/album";
+        let decode = |width, height| {
+            let mut png = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(width, height)
+                .write_to(&mut png, image::ImageOutputFormat::Png)?;
+            Ok::<_, image::ImageError>(decode_sleeve(png.get_ref(), 32, true, Some(url)).unwrap())
+        };
+        assert_eq!(decode(12, 8)?.source_url, None);
+        assert_eq!(decode(8, 8)?.source_url.as_deref(), Some(url));
+        Ok(())
+    }
 
     #[test]
     fn letterboxed_remote_frames_lose_their_bars_and_side_padding() {
