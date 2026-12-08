@@ -36,6 +36,20 @@ pub struct YouTubeSource {
     track: Track,
     cache: Arc<StreamCache>,
 }
+impl YouTubeSource {
+    pub async fn prepare(&self) -> Result<(), youtube::Error> {
+        let streams = youtube::resolve_streams(&self.track.id, None).await?;
+        if let Ok(mut cached) = self.cache.0.lock()
+            && cached.is_none()
+        {
+            *cached = Some(CachedStreams {
+                created: Instant::now(),
+                streams,
+            });
+        }
+        Ok(())
+    }
+}
 impl From<Track> for YouTubeSource {
     fn from(track: Track) -> Self {
         Self {

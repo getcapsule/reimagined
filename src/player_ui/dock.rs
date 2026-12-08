@@ -891,6 +891,29 @@ impl App {
         if len == 0 {
             rows = rows.push(text("The queue is empty.").size(13).color(MUTED));
         }
+        let mut upcoming = self.autoplay.upcoming().peekable();
+        if upcoming.peek().is_some() {
+            rows = rows.push(text("Playing next from Autoplay").size(13).color(MUTED));
+            for track in upcoming {
+                rows = rows.push(
+                    column![
+                        text(&track.title).size(14),
+                        text(&track.artist).size(13).color(MUTED),
+                    ]
+                    .spacing(2)
+                    .padding([0, 8]),
+                );
+            }
+        } else if self.autoplay.loading() {
+            rows = rows.push(text("Finding related songs…").size(13).color(MUTED));
+        }
+        if self.autoplay.preference_error.is_some() {
+            rows = rows.push(
+                text("Couldn’t save the Autoplay setting.")
+                    .size(13)
+                    .color(MUTED),
+            );
+        }
         let queue = column![
             row![
                 text("Play queue").size(18),
@@ -899,6 +922,7 @@ impl App {
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1),
+            material::toggle("Autoplay", self.autoplay.enabled, Message::Autoplay),
             container(material::scrollable(rows).height(Length::Shrink))
                 .max_height((self.window_size.height - 240.).clamp(60., 300.)),
             row![
@@ -1009,8 +1033,7 @@ impl App {
                 3,
                 icon!("next"),
                 "Next",
-                (self.queue.index() + 1 < self.queue.entries().len())
-                    .then(|| Message::Select(self.queue.index() + 1)),
+                self.next_track_action(),
                 false,
                 false
             ),

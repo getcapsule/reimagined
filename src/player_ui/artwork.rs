@@ -58,6 +58,14 @@ impl Artwork {
         self.details.as_ref()?.art.as_ref()?.source_url.as_deref()
     }
 
+    pub(super) fn file_details(&self, path: &Path) -> Option<&Details> {
+        if matches!(&self.key, Some(Key::File(current)) if current == path) {
+            self.details.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.pending
     }

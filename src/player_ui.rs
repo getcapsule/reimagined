@@ -1,6 +1,7 @@
 use capsule::audio::{AudioError, Event, OutputDevice, Playback, Player, Source, TrackInfo};
 use capsule::discord::{DiscordPresence, NowPlaying, PlaybackState, Preference, TrackPresence};
 mod artwork;
+mod autoplay;
 mod background;
 mod context;
 mod discover;
@@ -217,6 +218,7 @@ struct App {
     logo: iced::widget::image::Handle,
     shuffle_order: Option<Vec<usize>>,
     repeat: bool,
+    autoplay: autoplay::Autoplay,
     discover: discover::Pane,
     #[cfg(windows)]
     maximized: bool,
@@ -260,6 +262,9 @@ enum Message {
     SaveQueue,
     Shuffle,
     Repeat,
+    Autoplay(bool),
+    AutoplayNext,
+    AutoplayLoaded(u64, Option<capsule::providers::youtube::RadioPage>),
     AudioSettings,
     CloseMenu,
     TrackMenu(SavedTrack, iced::Point),
@@ -352,6 +357,7 @@ impl App {
             ),
             shuffle_order: None,
             repeat: false,
+            autoplay: autoplay::Autoplay::load(),
             discover: Default::default(),
             #[cfg(windows)]
             maximized: false,
@@ -372,6 +378,7 @@ impl App {
         app
     }
     fn load(&mut self, sources: impl IntoIterator<Item = QueueItem>) {
+        self.autoplay.reset();
         self.shuffle_order = None;
         self.queue = sources.into_iter().collect();
         self.info = None;
@@ -475,6 +482,7 @@ impl App {
                     self.start(Duration::ZERO, true);
                 }
                 Ok(Some(Event::Ended)) => {
+                    let completed = matches!(self.transport, Transport::Playing(_));
                     if matches!(self.transport, Transport::Opening { .. }) {
                         self.info = None;
                         let failed_online = self.skipped.keys().rev().copied().find(|&index| {
@@ -486,6 +494,7 @@ impl App {
                         if let Some(error) =
                             failed_online.and_then(|index| self.skipped.remove(&index))
                         {
+                            self.autoplay.reset();
                             self.transport = Transport::Failed(error);
                             self.scrub = None;
                             continue;
@@ -500,6 +509,11 @@ impl App {
                         self.queue.select(0);
                         self.info = None;
                         self.start(Duration::ZERO, true);
+                    } else {
+                        self.autoplay.continuing = self.autoplay.enabled
+                            && !self.repeat
+                            && completed
+                            && !position.is_zero();
                     }
                     self.scrub = None;
                 }
@@ -515,6 +529,7 @@ impl App {
     }
 
     fn fail(&mut self, error: AudioError) {
+        self.autoplay.reset();
         self.transport = Transport::Failed(error.to_string());
         self.scrub = None;
     }
@@ -617,6 +632,8 @@ impl App {
         }
         let screen = self.screen;
         let action = self.handle(message);
+        self.remember_played_track();
+        let autoplay = self.sync_autoplay();
         let artwork = self.sync_art();
         let now = std::time::Instant::now();
         if screen != self.screen {
@@ -653,7 +670,7 @@ impl App {
         }
         let lyrics = self.sync_lyrics();
         self.publish_presence();
-        Task::batch([action, artwork, lyrics])
+        Task::batch([action, autoplay, artwork, lyrics])
     }
 
     fn update_accent(&mut self) {
@@ -811,6 +828,7 @@ impl App {
                 }
             }
             Message::Enqueue(track) => {
+                self.autoplay.reset();
                 self.menu = None;
                 let index = self.queue.entries().len();
                 if let Some(order) = &mut self.shuffle_order {
@@ -916,8 +934,23 @@ impl App {
                     self.load([QueueItem::Direct(Source::YouTube(track.clone().into()))]);
                 }
             }
-            Message::Repeat => self.repeat = !self.repeat,
-            Message::Shuffle => self.shuffle(),
+            Message::Repeat => {
+                self.autoplay.reset();
+                self.repeat = !self.repeat;
+            }
+            Message::Shuffle => {
+                self.autoplay.reset();
+                self.shuffle();
+            }
+            Message::Autoplay(enabled) => self.autoplay.set_enabled(enabled),
+            Message::AutoplayNext => {
+                let playing = !matches!(
+                    self.transport,
+                    Transport::Paused(_) | Transport::Opening { playing: false, .. }
+                );
+                self.play_autoplay_next(playing);
+            }
+            Message::AutoplayLoaded(revision, page) => self.autoplay.receive(revision, page),
             Message::Artwork(path, details) => {
                 self.artwork.received(&path, details);
                 self.publish_presence();
@@ -934,6 +967,7 @@ impl App {
                     && let Some(list) = self.playlists.contents()
                     && index < list.entries.len()
                 {
+                    self.autoplay.reset();
                     self.shuffle_order = None;
                     self.queue = list
                         .entries
@@ -965,6 +999,7 @@ impl App {
                 if let Some(tracks) = self.library.tracks()
                     && !tracks.is_empty()
                 {
+                    self.autoplay.reset();
                     self.shuffle_order = None;
                     self.queue = tracks.iter().cloned().map(QueueItem::Indexed).collect();
                     self.info = None;
@@ -1000,6 +1035,7 @@ impl App {
             Message::Test => self.load([QueueItem::Direct(Source::StereoCheck)]),
             Message::Select(index) => {
                 if self.queue.select(index) {
+                    self.autoplay.reset();
                     let playing = !matches!(
                         self.transport,
                         Transport::Paused(_) | Transport::Opening { playing: false, .. }
@@ -1035,6 +1071,7 @@ impl App {
                         }
                     }
                     Transport::Ended(_) => {
+                        self.autoplay.reset();
                         self.queue.select(0);
                         self.info = None;
                         self.start(Duration::ZERO, true);
@@ -1043,6 +1080,7 @@ impl App {
                 }
             }
             Message::Stop => {
+                self.autoplay.reset();
                 self.transport = Transport::Idle;
                 self.scrub = None;
                 if let Err(e) = self.player.stop() {
@@ -1064,6 +1102,7 @@ impl App {
                         .track_duration(self.position())
                         .unwrap_or(Duration::MAX);
                     if Duration::from_secs_f32(secs) >= end {
+                        self.autoplay.reset();
                         if self.queue.select(self.queue.index() + 1) {
                             self.info = None;
                             self.start(Duration::ZERO, playing);

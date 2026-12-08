@@ -64,7 +64,6 @@ pub(super) struct DecoderPool {
 impl DecoderPool {
     pub fn new() -> Result<Self, AudioError> {
         let pool = Self::default();
-        // One spare worker lets a new source start while a cancelled read unwinds.
         for _ in 0..2 {
             let work = pool.state.clone();
             thread::Builder::new()
