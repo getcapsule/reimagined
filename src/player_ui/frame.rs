@@ -80,8 +80,12 @@ pub(super) fn perform(action: Action) -> Task<Message> {
     window::oldest().and_then(move |id| match action {
         Action::Minimize => window::minimize(id, true),
         Action::Maximize => window::toggle_maximize(id),
-        Action::Close => window::close(id),
+        Action::Close => close(id),
     })
+}
+
+fn close(id: window::Id) -> Task<Message> {
+    window::set_mode(id, window::Mode::Hidden).chain(iced::exit())
 }
 
 pub(super) fn install() -> Task<Message> {
@@ -188,6 +192,10 @@ unsafe extern "system" fn hit_test(
 ) -> LRESULT {
     // The system supplies the window handle and message parameters on the owning thread.
     unsafe {
+        if msg == WM_CLOSE {
+            ShowWindow(hwnd, SW_HIDE);
+            return DefSubclassProc(hwnd, msg, w, l);
+        }
         if matches!(msg, WM_SIZE | WM_DPICHANGED) {
             let result = DefSubclassProc(hwnd, msg, w, l);
             let _ = round_window(hwnd);
