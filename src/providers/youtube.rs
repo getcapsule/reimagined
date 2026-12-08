@@ -1,4 +1,7 @@
-mod music;
+pub(crate) mod music;
+mod radio;
+
+pub use radio::{RadioCursor, RadioPage, RadioSeed, album_cover};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,6 +56,23 @@ impl VideoId {
     pub fn url(&self) -> String {
         format!("https://www.youtube.com/watch?v={}", self.0)
     }
+    pub fn thumbnail_url(&self) -> String {
+        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.0)
+    }
+}
+
+pub fn is_album_cover_url(source: &str) -> bool {
+    reqwest::Url::parse(source).is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("lh3.googleusercontent.com" | "lh3.google.com")
+            )
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.path() != "/"
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
@@ -388,30 +408,40 @@ pub(crate) fn resolve(id: &VideoId, format: Option<&str>) -> Result<Streams, Err
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        if !binary()?.is_file() {
-            return Err(Error::Unavailable(
-                "Open YouTube search first to install the playback helper.".into(),
-            ));
-        }
-        let arguments = || vec![
+    runtime.block_on(resolve_streams(id, format))
+}
+
+pub(crate) async fn resolve_streams(id: &VideoId, format: Option<&str>) -> Result<Streams, Error> {
+    if !binary()?.is_file() {
+        return Err(Error::Unavailable(
+            "Open YouTube search first to install the playback helper.".into(),
+        ));
+    }
+    let arguments = || {
+        vec![
             "--no-playlist".into(),
             "-f".into(),
             format
                 .unwrap_or("bestaudio[ext=webm][acodec=opus][abr>=96][protocol=https]/bestaudio[ext=m4a][acodec=mp4a.40.2][abr>=96][protocol=https]")
                 .into(),
             id.url(),
-        ];
-        let mut primary = arguments();
-        primary.extend(["--extractor-args".into(), "youtube:player_client=visionos;skip=hls,dash".into()]);
-        let output = match execute(primary).await {
-            Ok(output) => output,
-            Err(Error::Helper(yt_dlp::error::Error::CommandFailed { stderr, .. }))
-                if stderr.contains("Requested format is not available") => execute(arguments()).await?,
-            Err(error) => return Err(error),
-        };
-        streams(&output)
-    })
+        ]
+    };
+    let mut primary = arguments();
+    primary.extend([
+        "--extractor-args".into(),
+        "youtube:player_client=visionos;skip=hls,dash".into(),
+    ]);
+    let output = match execute(primary).await {
+        Ok(output) => output,
+        Err(Error::Helper(yt_dlp::error::Error::CommandFailed { stderr, .. }))
+            if stderr.contains("Requested format is not available") =>
+        {
+            execute(arguments()).await?
+        }
+        Err(error) => return Err(error),
+    };
+    streams(&output)
 }
 
 pub async fn discover(provider: Arc<Youtube>) -> Result<Vec<Track>, Error> {

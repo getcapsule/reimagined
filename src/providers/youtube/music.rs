@@ -1,4 +1,5 @@
 use super::{Entry, Error, Track, VideoId, Youtube, execute};
+use crate::imports::model::Metadata;
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
@@ -84,7 +85,14 @@ fn enrich(mut song: CatalogSong, info: PublicMetadata) -> Result<Track, Error> {
     if song.0.artist.trim().is_empty() {
         song.0.artist = artist.to_owned();
     }
-    song.0.thumbnail = Some(info.thumbnail_url);
+    if !song
+        .0
+        .thumbnail
+        .as_deref()
+        .is_some_and(super::is_album_cover_url)
+    {
+        song.0.thumbnail = Some(info.thumbnail_url);
+    }
     Ok(song.0)
 }
 async fn song_metadata(client: &reqwest::Client, song: CatalogSong) -> Result<Track, Error> {
@@ -142,6 +150,60 @@ pub(super) async fn metadata(songs: Vec<CatalogSong>) -> Result<Vec<Track>, Erro
     }
     tracks.sort_by_key(|(index, _)| *index);
     Ok(tracks.into_iter().map(|(_, track)| track).collect())
+}
+
+pub(crate) async fn match_recording(
+    provider: &Youtube,
+    metadata: &Metadata,
+) -> Result<Option<Track>, Error> {
+    if metadata.title.trim().is_empty()
+        || metadata
+            .artists
+            .iter()
+            .all(|artist| artist.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let title = recording_title(&metadata.title, &metadata.artists);
+    let query = format!("{} {title}", metadata.artists.join(" "));
+    Ok(provider
+        .search_music(&query, 8)
+        .await?
+        .into_iter()
+        .find(|track| compatible(metadata, track)))
+}
+
+fn normalized(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+pub(crate) fn compatible(metadata: &Metadata, track: &Track) -> bool {
+    let artist = normalized(track.artist.trim_end_matches(" - Topic"));
+    normalized(recording_title(&metadata.title, &metadata.artists)) == normalized(&track.title)
+        && (metadata
+            .artists
+            .iter()
+            .any(|value| !value.trim().is_empty() && normalized(value) == artist)
+            || (!artist.is_empty() && normalized(&metadata.artists.join(" & ")) == artist))
+        && metadata
+            .duration_ms
+            .zip(track.duration)
+            .is_none_or(|(wanted, actual)| wanted.abs_diff(actual.as_millis() as u64) <= 3000)
+}
+
+fn recording_title<'a>(title: &'a str, artists: &[String]) -> &'a str {
+    if let Some((artist, song)) = title.split_once(" - ")
+        && !song.trim().is_empty()
+        && artists
+            .iter()
+            .any(|value| normalized(value) == normalized(artist))
+    {
+        return song.trim();
+    }
+    title
 }
 
 #[cfg(test)]
