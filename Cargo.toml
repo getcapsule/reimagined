@@ -1,14 +1,18 @@
 [package]
 name = "capsule"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 publish = false
+
+[workspace]
+members = ["crates/capsule-covers", "crates/capsule-lyrics"]
 
 [dependencies]
 base64 = "0.22"
 futures-util = "0.3"
 url = "2"
 capsule-lyrics = { path = "crates/capsule-lyrics" }
+capsule-covers = { path = "crates/capsule-covers" }
 yt-dlp = { version = "=1.4.6", default-features = false, features = ["rustls"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
 serde = { version = "1", features = ["derive"] }

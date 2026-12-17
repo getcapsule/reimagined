@@ -666,10 +666,11 @@ dependencies = [
 
 [[package]]
 name = "capsule"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "capsule-covers",
  "capsule-lyrics",
  "cpal",
  "dirs",
@@ -703,6 +704,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "capsule-covers"
+version = "0.1.0"
+dependencies = [
+ "image 0.24.9",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "capsule-lyrics"
 version = "0.1.0"
 dependencies = [
@@ -712,6 +728,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",

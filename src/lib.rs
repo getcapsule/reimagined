@@ -1,4 +1,5 @@
 pub mod audio;
+pub use capsule_covers as covers;
 pub mod discord;
 pub mod imports;
 pub mod library;

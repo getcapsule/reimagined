@@ -97,7 +97,7 @@ fn clock(duration: Duration) -> String {
 }
 
 fn artwork_url(source: Option<&str>) -> Option<&str> {
-    source.filter(|url| url.len() <= MAX_URL && crate::providers::album_art::is_public_url(url))
+    source.filter(|url| url.len() <= MAX_URL && crate::covers::is_valid_for_discord(url))
 }
 
 fn timestamps(now: &NowPlaying, at: SystemTime) -> Timestamps {

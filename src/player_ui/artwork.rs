@@ -1,5 +1,4 @@
 use super::{Message, background};
-use capsule::providers::album_art;
 use iced::{Task, widget::image::Handle};
 use lofty::{
     file::AudioFile,
@@ -43,11 +42,15 @@ pub(super) enum Request<'a> {
 pub(super) struct Artwork {
     key: Option<Key>,
     pending: bool,
+    remote: Option<std::sync::Arc<capsule::covers::Service>>,
     pub(super) tint: Option<background::Tint>,
     pub details: Option<Details>,
     pub error: Option<String>,
 }
 impl Artwork {
+    pub(super) fn attach_service(&mut self, service: std::sync::Arc<capsule::covers::Service>) {
+        self.remote = Some(service);
+    }
     pub(super) fn youtube_cover_url(
         &self,
         id: &capsule::providers::youtube::VideoId,
@@ -101,10 +104,11 @@ impl Artwork {
             _ => None,
         };
         self.pending = true;
+        let service = self.remote.clone();
         Task::perform(
             async move {
                 if let Some(track) = remote {
-                    return (key, youtube_details(track).await);
+                    return (key, youtube_details(track, service).await);
                 }
                 if let Some(track) = imported.as_mut() {
                     match capsule::imports::artwork_url(
@@ -169,7 +173,10 @@ impl Artwork {
     }
 }
 
-async fn youtube_details(track: capsule::providers::youtube::Track) -> Result<Details, String> {
+async fn youtube_details(
+    track: capsule::providers::youtube::Track,
+    service: Option<std::sync::Arc<capsule::covers::Service>>,
+) -> Result<Details, String> {
     let native_url = if track
         .thumbnail
         .as_deref()
@@ -195,8 +202,7 @@ async fn youtube_details(track: capsule::providers::youtube::Track) -> Result<De
     .map_err(|error| error.to_string())?;
 
     if !matches!(&art, Ok(Some(sleeve)) if sleeve.source_url.is_some())
-        && let Some(url) = album_art::catalog_cover(&track).await
-        && let Ok(Some(cover)) = tokio::task::spawn_blocking(move || catalog_sleeve(&url)).await
+        && let Some(cover) = resolve_catalog(&track, service).await
     {
         art = Ok(Some(cover));
     }
@@ -210,13 +216,20 @@ async fn youtube_details(track: capsule::providers::youtube::Track) -> Result<De
     })
 }
 
-fn catalog_sleeve(url: &str) -> Option<Sleeve> {
-    let larger = album_art::larger_catalog_url(url);
-    larger.as_deref().into_iter().chain([url]).find_map(|url| {
-        remote_sleeve(url, 512)
-            .ok()
-            .flatten()
-            .filter(|sleeve| sleeve.source_url.is_some())
+async fn resolve_catalog(
+    track: &capsule::providers::youtube::Track,
+    service: Option<std::sync::Arc<capsule::covers::Service>>,
+) -> Option<Sleeve> {
+    let service = service?;
+    let artist = track.artist.trim().trim_end_matches(" - Topic");
+    let duration_ms = track.duration.map(|d| d.as_millis() as u64);
+    let cover = service
+        .resolve(&track.title, artist, None, duration_ms, 512)
+        .await?;
+    let (width, height) = (cover.image.width(), cover.image.height());
+    Some(Sleeve {
+        cover: Handle::from_rgba(width, height, cover.image.into_raw()),
+        source_url: Some(cover.url),
     })
 }
 
@@ -259,7 +272,7 @@ fn remote_sleeve(url: &str, side: u32) -> Result<Option<Sleeve>, String> {
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let album_url = album_art::is_public_url(url).then_some(url);
+    let album_url = capsule::covers::is_valid_for_discord(url).then_some(url);
     Ok(decode_sleeve(&bytes, side, true, album_url))
 }
 

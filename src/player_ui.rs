@@ -41,6 +41,11 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
             paths.iter().cloned(),
             vec![OutputDevice::System],
         );
+        if let Ok(dir) = capsule::library::data_dir()
+            && let Ok(service) = capsule::covers::Service::new(reqwest::Client::new(), &dir)
+        {
+            app.artwork.attach_service(std::sync::Arc::new(service));
+        }
         let task = Task::batch([
             load_devices(OutputDevice::available),
             app.sync_art(),
