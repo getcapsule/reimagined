@@ -1309,6 +1309,66 @@ fn vertical_volume_popup_works_at_normal_and_minimum_widths() -> anyhow::Result<
 }
 
 #[test]
+fn dock_adds_the_current_track_to_a_playlist() -> anyhow::Result<()> {
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, mouse, renderer::Headless},
+    };
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![capsule::audio::OutputDevice::System],
+    );
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    let click = |app: &App, renderer: &mut iced::Renderer, point: iced::Point| {
+        let mut ui =
+            UserInterface::build(app.view(), app.window_size, Default::default(), renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages.retain(|message| !matches!(message, Message::MotionPointer(_, _)));
+        messages
+    };
+    for size in [WINDOW_SIZE, iced::Size::new(570., 700.)] {
+        app.window_size = size;
+        app.queue = std::iter::empty().collect();
+        let button = iced::Point::new(size.width - 173.5, size.height - 46.);
+        assert!(
+            click(&app, &mut renderer, button).is_empty(),
+            "nothing to add without a current track"
+        );
+        app.queue = ["First", "Second"]
+            .map(|s| QueueItem::Direct(Source::File(s.into())))
+            .into_iter()
+            .collect();
+        app.queue.select(1);
+        let messages = click(&app, &mut renderer, button);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::SaveTrack(SavedTrack::File(track))] if track.title == "Second"
+            ),
+            "dock button saves the playing track: {messages:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn presence_snapshot_excludes_imported_tracks() {
     use capsule::imports::model::{ImportedTrack, Metadata, Origin, Platform};
     for platform in [

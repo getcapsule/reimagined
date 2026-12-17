@@ -1138,6 +1138,14 @@ impl App {
         .width(if compact { 132 } else { 216 });
         let options = row![
             self.transport_control(
+                9,
+                icon!("playlist-add"),
+                "Add to playlist",
+                item.map(|item| Message::SaveTrack(item.saved())),
+                false,
+                false,
+            ),
+            self.transport_control(
                 5,
                 icon!("lyrics"),
                 if self.screen == Screen::Lyrics {
@@ -1184,7 +1192,7 @@ impl App {
         let face = row![
             metadata,
             playback,
-            container(options).align_right(if compact { 132 } else { 200 }),
+            container(options).align_right(if compact { 168 } else { 200 }),
         ]
         .spacing(if compact { 8 } else { 14 })
         .align_y(Alignment::Center)
