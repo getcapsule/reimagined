@@ -8,10 +8,7 @@ use iced::{
     Alignment, Element, Length, Task,
     widget::{column, row, space::horizontal as horizontal_space, text, text_input},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 mod import;
 
 #[derive(Default)]
@@ -386,12 +383,12 @@ impl Pane {
                                         track.origin.platform.as_str(),
                                         track.origin.external_id
                                     )),
-                                    (track.metadata.artwork_url.clone(), Some(track.clone())),
+                                    (None, Some(track.clone())),
                                 )),
                             })
                             .collect();
-                        let keys: HashSet<_> = jobs.keys().collect();
-                        self.covers.retain(|key, _| keys.contains(key));
+                        self.covers.retain(|key, _| jobs.contains_key(key));
+                        let client = Arc::new(super::artwork::CoverClient::default());
                         let slots = Arc::new(tokio::sync::Semaphore::new(4));
                         let cancel = capsule::imports::Cancellation::default();
                         let tasks = jobs
@@ -399,6 +396,7 @@ impl Pane {
                             .filter(|(key, _)| !self.covers.contains_key(key))
                             .map(|(key, (url, imported))| {
                                 let contents = contents.clone();
+                                let client = Arc::clone(&client);
                                 let slots = slots.clone();
                                 let cancel = cancel.clone();
                                 Task::perform(
@@ -423,7 +421,9 @@ impl Pane {
                                                     | super::artwork::Key::Remote(_) => url?
                                                         .as_deref()
                                                         .map(|url| {
-                                                            super::artwork::remote_cover(url, 64)
+                                                            super::artwork::remote_cover(
+                                                                &client, url, 64,
+                                                            )
                                                         })
                                                         .transpose()
                                                         .map(Option::flatten),

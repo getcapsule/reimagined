@@ -261,38 +261,27 @@ impl Pane {
                         t.metadata.artists.first().map_or("", String::as_str)
                     }
                 };
-                let label = [artist, album.as_str()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let item = super::material::button(column![
-                    text(track.title()).size(14),
-                    text(label).size(12)
-                ])
-                .width(Fill)
-                .padding([5, 8])
-                .style(if self.selected == i {
-                    dock::soft_button
-                } else {
-                    super::material::text_button
-                })
-                .on_press(Message::Search(Msg::Play {
-                    revision: self.revision,
-                    index: i,
-                }));
-                let item = row![
-                    item,
-                    dock::control(
-                        dock::icon!("playlist-add"),
-                        "Add to playlist",
-                        Some(Message::SaveTrack(track.clone())),
-                        false,
-                        false,
-                    )
-                ]
-                .spacing(4)
-                .align_y(iced::Alignment::Center);
+                let label = match (artist, album.as_str()) {
+                    ("", album) => text(album),
+                    (artist, "") => text(artist),
+                    _ => text(format!("{artist} \u{b7} {album}")),
+                };
+                let item =
+                    super::material::button(column![text(track.title()).size(14), label.size(12)])
+                        .width(Fill)
+                        .padding([5, 8])
+                        .style(if self.selected == i {
+                            dock::soft_button
+                        } else {
+                            super::material::text_button
+                        })
+                        .on_press(Message::Search(Msg::Play {
+                            revision: self.revision,
+                            index: i,
+                        }));
+                let item = row![item, dock::save_button(move || track.clone())]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center);
                 rows = rows.push(context::row(item, move |point| {
                     Message::TrackMenu(track.clone(), point)
                 }));

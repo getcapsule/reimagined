@@ -12,8 +12,7 @@ const DB_NAME: &str = "covers.sqlite3";
 
 #[derive(Debug, Clone)]
 pub struct CoverCache {
-    file: std::path::PathBuf,
-    write_gate: Arc<Mutex<()>>,
+    connection: Arc<Mutex<Connection>>,
 }
 
 impl CoverCache {
@@ -23,8 +22,7 @@ impl CoverCache {
         let conn = Connection::open(&file)?;
         Self::init(&conn)?;
         Ok(Self {
-            file,
-            write_gate: Arc::new(Mutex::new(())),
+            connection: Arc::new(Mutex::new(conn)),
         })
     }
 
@@ -70,8 +68,7 @@ impl CoverCache {
     }
 
     pub fn get(&self, key: &CoverKey) -> Result<Option<CacheEntry>, Error> {
-        let _guard = self.write_gate.lock().unwrap();
-        let conn = Connection::open(&self.file)?;
+        let conn = self.connection.lock().map_err(|_| Error::StorageTask)?;
         conn.query_row(
             "SELECT url, created, modified FROM covers WHERE key = ?1",
             params![key.to_storage_key()],
@@ -88,8 +85,7 @@ impl CoverCache {
     }
 
     pub fn set(&self, key: &CoverKey, entry: &CacheEntry) -> Result<(), Error> {
-        let _guard = self.write_gate.lock().unwrap();
-        let conn = Connection::open(&self.file)?;
+        let conn = self.connection.lock().map_err(|_| Error::StorageTask)?;
         self.prune(&conn)?;
         conn.execute(
             "INSERT OR REPLACE INTO covers (key, url, created, modified) VALUES (?1, ?2, ?3, ?4)",
@@ -121,7 +117,10 @@ mod tests {
         assert!(cache.get(&key)?.is_none());
         let entry = CacheEntry::new(Some("https://coverartarchive.org/release/x/front".into()));
         cache.set(&key, &entry)?;
-        let loaded = cache.get(&key)?.expect("cached entry");
+        drop(cache);
+        let loaded = CoverCache::open(dir.path())?
+            .get(&key)?
+            .expect("cached entry");
         assert_eq!(loaded.url, entry.url);
         assert!(!loaded.is_expired(std::time::Duration::from_secs(60)));
         Ok(())

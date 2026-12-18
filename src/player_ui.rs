@@ -549,6 +549,16 @@ impl App {
         ));
     }
 
+    fn open_picker(&mut self, track: SavedTrack) -> Task<Message> {
+        self.menu = None;
+        self.picker_revision += 1;
+        let revision = self.picker_revision;
+        let mut picker = playlists::Pane::default();
+        let task = picker.open(playlists::Mode::AddTrack(track));
+        self.playlist_picker = Some(picker);
+        task.map(move |msg| Message::PlaylistPicker(revision, msg))
+    }
+
     fn open_playlists(&mut self, mode: playlists::Mode) -> Task<Message> {
         self.screen = Screen::Playlists;
         self.playlists.open(mode).map(Message::Playlists)
@@ -624,7 +634,11 @@ impl App {
             self.update_accent();
             return Task::batch([
                 lyrics_reflow,
-                self.lyrics.frame(now, self.position()).map(Message::Lyrics),
+                if self.lyrics.animating() {
+                    self.lyrics.frame(now, self.position()).map(Message::Lyrics)
+                } else {
+                    Task::none()
+                },
                 if self.screen == Screen::Discover {
                     self.discover.frame(now)
                 } else {
@@ -798,7 +812,7 @@ impl App {
             }
             Message::Library(library::Msg::SaveTrack(i)) => {
                 if let Some(track) = self.library.tracks().and_then(|tracks| tracks.get(i)) {
-                    return self.update(Message::SaveTrack(SavedTrack::File(track.clone())));
+                    return self.open_picker(SavedTrack::File(track.clone()));
                 }
             }
             Message::Playlists(playlists::Msg::TrackMenu(i, point)) => {
@@ -829,7 +843,7 @@ impl App {
                         .contents()
                         .and_then(|list| list.entries.get(i))
                 {
-                    return self.update(Message::SaveTrack(track.track.clone()));
+                    return self.open_picker(track.track.clone());
                 }
             }
             Message::Enqueue(track) => {
@@ -846,15 +860,7 @@ impl App {
                     self.transport = Transport::Idle;
                 }
             }
-            Message::SaveTrack(track) => {
-                self.menu = None;
-                self.picker_revision += 1;
-                let revision = self.picker_revision;
-                let mut picker = playlists::Pane::default();
-                let task = picker.open(playlists::Mode::AddTrack(track));
-                self.playlist_picker = Some(picker);
-                return task.map(move |msg| Message::PlaylistPicker(revision, msg));
-            }
+            Message::SaveTrack(track) => return self.open_picker(track),
             Message::PlaylistPicker(revision, msg) => {
                 if revision == self.picker_revision
                     && let Some(picker) = &mut self.playlist_picker

@@ -38,6 +38,14 @@ impl Converter {
         output: &mut Vec<f32>,
     ) -> Result<(), AudioError> {
         output.clear();
+        if self.filter.is_none()
+            && self.input_channels == self.output_channels
+            && matches!(self.input_channels, 1 | 2)
+        {
+            let complete = samples.len() / self.input_channels * self.input_channels;
+            output.extend_from_slice(&samples[..complete]);
+            return Ok(());
+        }
         for frame in samples.chunks_exact(self.input_channels) {
             let left = if self.output_channels == 1 && frame.len() == 2 {
                 (frame[0] + frame[1]) * 0.5

@@ -1,6 +1,6 @@
 [package]
 name = "capsule"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2024"
 publish = false
 
@@ -39,6 +39,7 @@ thiserror = "2"
 discord-rich-presence = "1.1"
 
 [dev-dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 log = "0.4"
 iced_runtime = { git = "https://github.com/maxbergmark/iced", branch = "test/force_copy_src" }
 
@@ -50,3 +51,5 @@ cpal = { version = "0.16", features = ["audio_thread_priority"] }
 # Iced c038b58 with an alpha-capable DirectComposition surface on Windows.
 [patch."https://github.com/maxbergmark/iced"]
 iced_wgpu = { path = "vendor/iced_wgpu" }
+# Iced c038b58 with shadows clipped to software redraw regions.
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

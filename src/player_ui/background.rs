@@ -270,7 +270,7 @@ fn palette(source: &::image::RgbaImage) -> Option<[Glow; 4]> {
             neutral.position[i] += component * alpha;
         }
     }
-    let mut order: Vec<_> = (0..24).collect();
+    let mut order: [usize; 24] = std::array::from_fn(|index| index);
     order.sort_by(|a, b| buckets[*b].weight.total_cmp(&buckets[*a].weight));
     let first = order[0];
     let main = buckets[first];

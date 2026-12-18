@@ -68,6 +68,27 @@ fn scroll(id: &'static str, x: f32) -> Task<Message> {
 fn card_width(width: f32) -> f32 {
     ((width - 24.) / 3.).clamp(174., 246.)
 }
+fn featured_cover(cover: image::Handle) -> image::Handle {
+    let image::Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    } = cover
+    else {
+        return cover;
+    };
+    let rows = (width / 4 * 3).min(height);
+    let stride = width as usize * 4;
+    let start = ((height - rows) / 2) as usize * stride;
+    // A Bytes slice would keep the discarded top and bottom rows alive.
+    image::Handle::from_rgba(
+        width,
+        rows,
+        pixels[start..start + rows as usize * stride].to_vec(),
+    )
+}
+
 fn art(pick: &Pick, width: f32, height: f32) -> Element<'_, Message> {
     if matches!(pick.cover, Cover::Loading) {
         return super::skeleton::block(width, height);
@@ -154,9 +175,13 @@ impl Pane {
             }
         };
         let slots = Arc::new(tokio::sync::Semaphore::new(4));
+        let client = Arc::new(artwork::CoverClient::default());
         let tasks = picks
             .iter()
-            .map(|pick| {
+            .enumerate()
+            .map(|(index, pick)| {
+                let client = Arc::clone(&client);
+                let side = if index < FEATURED { 512 } else { 128 };
                 let track = pick.track.clone();
                 let slots = slots.clone();
                 Task::perform(
@@ -164,7 +189,12 @@ impl Pane {
                         let id = track.id.clone();
                         let result = match slots.acquire_owned().await {
                             Ok(_permit) => tokio::task::spawn_blocking(move || {
-                                artwork::youtube_cover(&track, 512)
+                                let cover = artwork::youtube_cover(&client, &track, side)?;
+                                Ok(if index < FEATURED {
+                                    cover.map(featured_cover)
+                                } else {
+                                    cover
+                                })
                             })
                             .await
                             .map_err(|e| e.to_string())
@@ -335,15 +365,9 @@ impl Pane {
             });
         let content = row![
             button,
-            dock::control(
-                dock::icon!("playlist-add"),
-                "Add to playlist",
-                Some(Message::SaveTrack(
-                    capsule::library::playlists::SavedTrack::YouTube(pick.track.clone())
-                )),
-                false,
-                false,
-            )
+            dock::save_button(move || capsule::library::playlists::SavedTrack::YouTube(
+                pick.track.clone()
+            ))
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -507,16 +531,10 @@ impl Pane {
                             revision: self.revision,
                             index,
                         }),
-                        dock::control(
-                            dock::icon!("playlist-add"),
-                            "Add to playlist",
-                            Some(Message::SaveTrack(
-                                capsule::library::playlists::SavedTrack::YouTube(
-                                    pick.track.clone()
-                                )
-                            )),
-                            false,
-                            false
+                        dock::save_button(
+                            move || capsule::library::playlists::SavedTrack::YouTube(
+                                pick.track.clone()
+                            )
                         )
                     ]
                     .spacing(4),
@@ -638,6 +656,23 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn featured_art_uses_the_center_rows_for_the_card() {
+        let cover = image::Handle::from_rgba(8, 8, (0..=255u8).collect::<Vec<_>>());
+        let image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = featured_cover(cover)
+        else {
+            panic!("expected RGBA artwork");
+        };
+        assert_eq!((width, height), (8, 6));
+        assert_eq!(pixels.len(), 8 * 6 * 4);
+        assert_eq!((pixels[0], pixels[pixels.len() - 1]), (32, 223));
+    }
+
     fn fixture() -> Pane {
         let picks = (0..24)
             .map(|i| Pick {

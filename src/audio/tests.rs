@@ -2,6 +2,18 @@ use super::{AudioError, Reader, Source, convert::Converter};
 use std::time::Duration;
 
 #[test]
+fn matching_audio_copies_only_complete_frames() -> Result<(), AudioError> {
+    let mut output = vec![0.0; 8];
+    for channels in [1, 2] {
+        let mut converter = Converter::new(48000, 48000, channels, channels)?;
+        let samples = [0.5, -0.5, 0.25];
+        converter.push(&samples, &mut output)?;
+        assert_eq!(output, &samples[..if channels == 1 { 3 } else { 2 }]);
+    }
+    Ok(())
+}
+
+#[test]
 fn stereo_check_seeks_to_the_right_channel() -> Result<(), AudioError> {
     let mut reader = Reader::open(&Source::StereoCheck, Duration::from_millis(1350))?;
     let mut count = 0i32;

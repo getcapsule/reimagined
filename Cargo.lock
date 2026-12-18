@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "capsule"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -695,6 +695,7 @@ dependencies = [
  "symphonia-adapter-libopus",
  "tempfile",
  "thiserror 2.0.21",
+ "tiny-skia",
  "tokio",
  "url",
  "walkdir",
@@ -2327,7 +2328,6 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.14.0"
-source = "git+https://github.com/maxbergmark/iced?branch=test%2Fforce_copy_src#c038b58400488a60dd5e4ca4e5ffb030b4b7fd84"
 dependencies = [
  "bytemuck",
  "cosmic-text",

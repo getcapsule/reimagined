@@ -192,6 +192,10 @@ unsafe extern "system" fn hit_test(
 ) -> LRESULT {
     // The system supplies the window handle and message parameters on the owning thread.
     unsafe {
+        if msg == WM_NCACTIVATE {
+            // Forward focus changes without asking Windows to paint a caption.
+            return DefSubclassProc(hwnd, msg, w, -1);
+        }
         if msg == WM_CLOSE {
             ShowWindow(hwnd, SW_HIDE);
             return DefSubclassProc(hwnd, msg, w, l);

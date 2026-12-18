@@ -546,7 +546,7 @@ impl Pane {
                                     let face: Element<'_, super::Message> =
                                         if line.text.trim().is_empty() {
                                             Space::new().height(5).into()
-                                        } else if line.words.is_empty() {
+                                        } else if line.words.is_empty() || focus == 0. {
                                             text(&line.text)
                                                 .size(size)
                                                 .font(material::HEADING)

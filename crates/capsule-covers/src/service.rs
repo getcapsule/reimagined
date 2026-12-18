@@ -103,8 +103,8 @@ impl Service {
     async fn load_image(&self, key: &CoverKey, side: u32) -> Option<image::RgbaImage> {
         let path = self.image_path(key);
         tokio::task::spawn_blocking(move || {
-            let bytes = std::fs::read(path).ok()?;
-            processor::process(&bytes, side)
+            let source = processor::decode_file(&path, MAX_IMAGE_BYTES)?;
+            Some(processor::resize_to_square(source, side))
         })
         .await
         .ok()
@@ -112,7 +112,7 @@ impl Service {
     }
 
     async fn fetch(&self, url: &str) -> Option<Vec<u8>> {
-        let response = self
+        let mut response = self
             .http
             .get(url)
             .header("User-Agent", USER_AGENT)
@@ -122,14 +122,18 @@ impl Service {
             .ok()?
             .error_for_status()
             .ok()?;
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
-        {
+        let size = response.content_length().unwrap_or_default();
+        if size > MAX_IMAGE_BYTES as u64 {
             return None;
         }
-        let bytes = response.bytes().await.ok()?.to_vec();
-        (!bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES).then_some(bytes)
+        let mut bytes = Vec::with_capacity(size as usize);
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > MAX_IMAGE_BYTES - bytes.len() {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     fn image_path(&self, key: &CoverKey) -> PathBuf {

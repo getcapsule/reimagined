@@ -1,52 +1,57 @@
 use crate::config::{DISCORD_MAX_DIMENSION, MAX_IMAGE_BYTES};
 use image::{DynamicImage, GenericImageView};
-use std::io::Cursor;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Cursor, Seek},
+    path::Path,
+};
 
 pub fn process(bytes: &[u8], max_dimension: u32) -> Option<image::RgbaImage> {
+    Some(resize_to_square(decode_bytes(bytes)?, max_dimension))
+}
+
+pub fn decode_bytes(bytes: &[u8]) -> Option<DynamicImage> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
+    decode(Cursor::new(bytes))
+}
 
-    let reader = || {
-        image::io::Reader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()
-    };
+pub fn decode_file(path: &Path, max_bytes: usize) -> Option<DynamicImage> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes.min(MAX_IMAGE_BYTES) as u64 {
+        return None;
+    }
+    decode(BufReader::new(file))
+}
 
-    let (w, h) = reader()?.into_dimensions().ok()?;
+fn decode(mut input: impl BufRead + Seek) -> Option<DynamicImage> {
+    let header = image::io::Reader::new(&mut input)
+        .with_guessed_format()
+        .ok()?;
+    let format = header.format()?;
+    let (w, h) = header.into_dimensions().ok()?;
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_000_000 {
         return None;
     }
-
-    let source = reader()?.decode().ok()?;
-    Some(resize_to_square(source, max_dimension))
+    input.rewind().ok()?;
+    let mut reader = image::io::Reader::with_format(input, format);
+    let mut limits = image::io::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 pub fn resize_to_square(img: DynamicImage, side: u32) -> image::RgbaImage {
     let (width, height) = img.dimensions();
 
-    let scale = side as f64 / width.min(height) as f64;
-    let new_width = (width as f64 * scale).round().max(side as f64) as u32;
-    let new_height = (height as f64 * scale).round().max(side as f64) as u32;
-
-    let resized = image::imageops::resize(
-        &img,
-        new_width,
-        new_height,
-        image::imageops::FilterType::Lanczos3,
-    );
-
-    let offset_x = new_width.saturating_sub(side) / 2;
-    let offset_y = new_height.saturating_sub(side) / 2;
-
-    image::imageops::crop_imm(
-        &resized,
-        offset_x,
-        offset_y,
-        side.min(new_width),
-        side.min(new_height),
-    )
-    .to_image()
+    if width == side && height == side {
+        return img.into_rgba8();
+    }
+    let edge = width.min(height);
+    let square = img.view((width - edge) / 2, (height - edge) / 2, edge, edge);
+    image::imageops::resize(&*square, side, side, image::imageops::FilterType::Lanczos3)
 }
 
 pub fn is_valid_for_discord(url: &str) -> bool {
@@ -98,11 +103,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_and_memory_decoders_agree_and_enforce_file_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cached.img");
+        let image = DynamicImage::new_rgba8(64, 31);
+        image.save_with_format(&path, image::ImageFormat::Png)?;
+        let bytes = std::fs::read(&path)?;
+        assert_eq!(decode_file(&path, bytes.len()), Some(image));
+        assert_eq!(decode_file(&path, bytes.len()), decode_bytes(&bytes));
+        assert!(decode_file(&path, bytes.len() - 1).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn resize_preserves_aspect_ratio_and_crops_to_square() {
         let img = DynamicImage::new_rgba8(200, 100);
         let result = resize_to_square(img, 100);
         assert_eq!(result.width(), 100);
         assert_eq!(result.height(), 100);
+    }
+
+    #[test]
+    fn exact_size_reuses_the_pixel_buffer() {
+        let img = image::RgbaImage::new(512, 512);
+        let pixels = img.as_ptr();
+        let result = resize_to_square(DynamicImage::ImageRgba8(img), 512);
+        assert_eq!(pixels, result.as_ptr());
     }
 
     #[test]

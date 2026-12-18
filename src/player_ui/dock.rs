@@ -65,19 +65,42 @@ pub(super) fn control<'a, M: Clone + 'a>(
     primary: bool,
     active: bool,
 ) -> Element<'a, M> {
-    control_face(glyph, label, msg, primary, active, None)
+    control_face(
+        glyph,
+        label,
+        msg.is_some(),
+        move |button| button.on_press_maybe(msg),
+        primary,
+        active,
+        None,
+    )
+}
+
+pub(super) fn save_button<'a>(
+    track: impl Fn() -> capsule::library::playlists::SavedTrack + 'a,
+) -> Element<'a, Message> {
+    control_face(
+        icon!("playlist-add"),
+        "Add to playlist",
+        true,
+        move |button| button.on_press_with(move || Message::SaveTrack(track())),
+        false,
+        false,
+        None,
+    )
 }
 
 fn control_face<'a, M: Clone + 'a>(
     glyph: iced::widget::Svg<'a>,
     label: &'a str,
-    msg: Option<M>,
+    enabled: bool,
+    bind: impl FnOnce(iced::widget::Button<'a, M>) -> iced::widget::Button<'a, M>,
     primary: bool,
     active: bool,
     motion_hover: Option<f32>,
 ) -> Element<'a, M> {
     let size = if primary { 34 } else { 27 };
-    let face = glyph.opacity(if msg.is_some() { 1. } else { 0.38_f32 });
+    let face = glyph.opacity(if enabled { 1. } else { 0.38_f32 });
     let b = super::material::button(
         container(face)
             .center_x(Length::Fill)
@@ -86,7 +109,6 @@ fn control_face<'a, M: Clone + 'a>(
     .width(size)
     .height(size)
     .padding(0)
-    .on_press_maybe(msg)
     .style(move |theme, state| {
         let hover = motion_hover.unwrap_or({
             if matches!(state, button::Status::Hovered | button::Status::Pressed) {
@@ -132,6 +154,7 @@ fn control_face<'a, M: Clone + 'a>(
             ..Default::default()
         }
     });
+    let b = bind(b);
     tooltip(b, text(label).size(13), tooltip::Position::Top)
         .gap(6)
         .style(super::material::tooltip)
@@ -158,6 +181,25 @@ impl App {
         52. + (expanded - 52.) * self.rail_amount()
     }
 
+    fn save_current_button(&self) -> Element<'_, Message> {
+        let key = Control::Transport(9);
+        let (hover, press) = self.motion.sample(key);
+        let item = self.queue.current();
+        let button = control_face(
+            icon!("playlist-add"),
+            "Add to playlist",
+            item.is_some(),
+            move |button| match item {
+                Some(item) => button.on_press_with(move || Message::SaveTrack(item.saved())),
+                None => button,
+            },
+            false,
+            false,
+            Some(hover),
+        );
+        visual::detent(button, key, press, item.is_some())
+    }
+
     fn transport_control<'a>(
         &self,
         index: u8,
@@ -171,7 +213,15 @@ impl App {
         let (hover, press) = self.motion.sample(key);
         let enabled = msg.is_some();
         visual::detent(
-            control_face(glyph, label, msg, primary, active, Some(hover)),
+            control_face(
+                glyph,
+                label,
+                msg.is_some(),
+                move |button| button.on_press_maybe(msg),
+                primary,
+                active,
+                Some(hover),
+            ),
             key,
             press,
             enabled,
@@ -869,13 +919,7 @@ impl App {
                         super::material::text_button
                     })
                     .on_press(Message::Select(index)),
-                    control(
-                        icon!("playlist-add"),
-                        "Add to playlist",
-                        Some(Message::SaveTrack(item.saved())),
-                        false,
-                        false
-                    )
+                    save_button(move || item.saved())
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -1137,14 +1181,7 @@ impl App {
         .align_y(Alignment::Center)
         .width(if compact { 132 } else { 216 });
         let options = row![
-            self.transport_control(
-                9,
-                icon!("playlist-add"),
-                "Add to playlist",
-                item.map(|item| Message::SaveTrack(item.saved())),
-                false,
-                false,
-            ),
+            self.save_current_button(),
             self.transport_control(
                 5,
                 icon!("lyrics"),
