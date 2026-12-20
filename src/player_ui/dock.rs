@@ -636,7 +636,7 @@ impl App {
         self.dock_popup == Some(DockPopup::Volume)
     }
 
-    fn track_title(&self) -> &str {
+    pub(super) fn track_title(&self) -> &str {
         self.artwork
             .details
             .as_ref()
@@ -645,7 +645,7 @@ impl App {
             .unwrap_or("Play your music")
     }
 
-    fn artist(&self) -> Option<&str> {
+    pub(super) fn artist(&self) -> Option<&str> {
         self.artwork
             .details
             .as_ref()
@@ -857,7 +857,7 @@ impl App {
         .into()
     }
 
-    fn cover_art(&self, side: f32, radius: f32) -> Element<'_, Message> {
+    pub(super) fn cover_art(&self, side: f32, radius: f32) -> Element<'_, Message> {
         let cover = self
             .artwork
             .details
@@ -1180,7 +1180,24 @@ impl App {
         .padding([0, 4])
         .align_y(Alignment::Center)
         .width(if compact { 132 } else { 216 });
+        let mini_open = self.mini.window.is_some();
         let options = row![
+            self.transport_control(
+                10,
+                icon!("mini-player"),
+                if mini_open {
+                    "Close Mini Player"
+                } else {
+                    "Open Mini Player"
+                },
+                Some(if mini_open {
+                    Message::CloseMiniPlayer
+                } else {
+                    Message::OpenMiniPlayer
+                }),
+                false,
+                mini_open,
+            ),
             self.save_current_button(),
             self.transport_control(
                 5,
@@ -1226,14 +1243,10 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
         let playback = self.playback_controls(false);
-        let face = row![
-            metadata,
-            playback,
-            container(options).align_right(if compact { 168 } else { 200 }),
-        ]
-        .spacing(if compact { 8 } else { 14 })
-        .align_y(Alignment::Center)
-        .height(Length::Fill);
+        let face = row![metadata, playback, container(options).align_right(202),]
+            .spacing(if compact { 8 } else { 14 })
+            .align_y(Alignment::Center)
+            .height(Length::Fill);
         let mut dock = column![].spacing(6);
         if let Transport::Failed(error) = &self.transport {
             dock = dock.push(text(error).size(12).color(MUTED));

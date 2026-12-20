@@ -1,7 +1,7 @@
 use iced::advanced::{Layout, Renderer as _, Widget, layout, renderer, widget::Tree};
 use iced::{Border, Color, Length, Rectangle, Renderer, Size, Theme, mouse};
 
-pub(super) struct Rim {
+pub(in crate::player_ui) struct Rim {
     pub top: f32,
 }
 impl<M> Widget<M, Theme, Renderer> for Rim {

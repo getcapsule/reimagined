@@ -1639,3 +1639,429 @@ fn cover_click_moves_artwork_left_and_opens_lyrics_on_the_right() -> anyhow::Res
     }
     Ok(())
 }
+
+#[test]
+fn dock_mini_player_button_opens_and_closes_the_window_without_overlapping_controls()
+-> anyhow::Result<()> {
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, mouse, renderer::Headless},
+    };
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    for size in [WINDOW_SIZE, iced::Size::new(570., 700.)] {
+        app.window_size = size;
+        let click = |app: &App, renderer: &mut iced::Renderer| {
+            let mut ui = UserInterface::build(app.view(), size, Default::default(), renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(iced::Point::new(size.width - 208.5, size.height - 46.)),
+                renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages.retain(|message| !matches!(message, Message::MotionPointer(_, _)));
+            messages
+        };
+        let messages = click(&app, &mut renderer);
+        assert!(
+            matches!(messages.as_slice(), [Message::OpenMiniPlayer]),
+            "{messages:?}"
+        );
+        let _ = app.update(Message::OpenMiniPlayer);
+        let id = app.mini.window.expect("mini window id");
+        assert_eq!(app.mini.window, Some(id));
+        let messages = click(&app, &mut renderer);
+        assert!(
+            matches!(messages.as_slice(), [Message::CloseMiniPlayer]),
+            "{messages:?}"
+        );
+        let _ = app.update(Message::CloseMiniPlayer);
+        let _ = app.update(Message::WindowClosed(id));
+        assert!(app.mini.window.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn mini_player_controls_emit_the_shared_actions() -> anyhow::Result<()> {
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, mouse, renderer::Headless},
+    };
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    app.queue = [0, 1]
+        .map(|_| QueueItem::Direct(Source::StereoCheck))
+        .into_iter()
+        .collect();
+    app.queue.select(1);
+    app.artwork.details = Some(artwork::Details {
+        title: Some("Stereo check".into()),
+        artist: Some("Capsule".into()),
+        duration: Some(Duration::from_secs(180)),
+        ..Default::default()
+    });
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    let click = |app: &App, renderer: &mut iced::Renderer, point: iced::Point| {
+        let mut ui = UserInterface::build(
+            app.mini_view(),
+            mini::WINDOW_SIZE,
+            Default::default(),
+            renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(217., 155.)).as_slice(),
+        [Message::Select(0)]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(256., 155.)).as_slice(),
+        [Message::Toggle]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(445., 155.)).as_slice(),
+        [Message::ToggleMiniLyrics]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(479., 155.)).as_slice(),
+        [Message::ToggleMiniVolume]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(454., 24.)).as_slice(),
+        [Message::ShowMainWindow]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(482., 24.)).as_slice(),
+        [Message::CloseMiniPlayer]
+    ));
+    let drag = click(&app, &mut renderer, iced::Point::new(77., 71.));
+    assert!(matches!(drag.as_slice(), [Message::MiniDrag]), "{drag:?}");
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(0., 80.)).as_slice(),
+        [Message::MiniResize(iced::window::Direction::West)]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(2., 2.)).as_slice(),
+        [Message::MiniResize(iced::window::Direction::NorthWest)]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(510., 180.)).as_slice(),
+        [Message::MiniResize(iced::window::Direction::SouthEast)]
+    ));
+    app.queue.select(0);
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(293., 155.)).as_slice(),
+        [Message::Select(1)]
+    ));
+    Ok(())
+}
+
+#[test]
+fn mini_player_volume_button_opens_a_popover_instead_of_muting() -> anyhow::Result<()> {
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, mouse, renderer::Headless},
+    };
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    app.mini.window = Some(iced::window::Id::unique());
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    let click = |app: &App, renderer: &mut iced::Renderer, point: iced::Point| {
+        let mut ui = UserInterface::build(
+            app.mini_view(),
+            mini::WINDOW_SIZE,
+            Default::default(),
+            renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(479., 155.)).as_slice(),
+        [Message::ToggleMiniVolume]
+    ));
+    let _ = app.update(Message::ToggleMiniVolume);
+    assert!(app.mini.volume_open);
+    assert!(!app.muted);
+    assert_eq!(app.effective_volume(), 65);
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(60., 80.)).as_slice(),
+        [Message::CloseMiniVolume]
+    ));
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(313., 109.)).as_slice(),
+        [Message::ToggleMute]
+    ));
+    let slider_messages = click(&app, &mut renderer, iced::Point::new(420., 109.));
+    assert!(
+        slider_messages
+            .iter()
+            .any(|message| matches!(message, Message::Volume(value) if *value > 70)),
+        "{slider_messages:?}"
+    );
+    let _ = app.update(Message::ToggleMute);
+    assert!(app.muted);
+    assert_eq!(app.volume, 65);
+    let _ = app.update(Message::ToggleMute);
+    assert!(!app.muted);
+    assert_eq!(app.volume, 65);
+    assert!(matches!(
+        click(&app, &mut renderer, iced::Point::new(479., 155.)).as_slice(),
+        [Message::CloseMiniVolume]
+    ));
+    let _ = app.update(Message::CloseMiniVolume);
+    assert!(!app.mini.volume_open);
+    Ok(())
+}
+
+#[test]
+fn mini_player_lyrics_toggle_preserves_size_and_shares_lyrics_pane() -> anyhow::Result<()> {
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    app.mini.window = Some(iced::window::Id::unique());
+    let size = app.mini.size();
+    let _ = app.update(Message::ToggleMiniLyrics);
+    assert_eq!(app.mini.mode(), mini::MiniMode::Lyrics);
+    assert_eq!(app.mini.size(), size);
+    assert!(app.lyrics.visible());
+    let _ = app.update(Message::ToggleMiniLyrics);
+    assert_eq!(app.mini.mode(), mini::MiniMode::NowPlaying);
+    assert_eq!(app.mini.size(), size);
+    assert!(!app.lyrics.visible());
+    Ok(())
+}
+
+#[test]
+fn mini_player_resize_messages_update_size_within_bounds() -> anyhow::Result<()> {
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    let id = iced::window::Id::unique();
+    app.mini.window = Some(id);
+    let _ = app.update(Message::WindowResized(id, iced::Size::new(700., 360.)));
+    assert_eq!(app.mini.size(), iced::Size::new(700., 360.));
+    let _ = app.update(Message::WindowResized(id, iced::Size::new(100., 20.)));
+    assert_eq!(app.mini.size(), mini::MIN_WINDOW_SIZE);
+    let _ = app.update(Message::WindowResized(id, iced::Size::new(2000., 2000.)));
+    assert_eq!(app.mini.size(), mini::MIN_WINDOW_SIZE);
+    let _ = app.update(Message::WindowResized(id, mini::MAX_WINDOW_SIZE));
+    assert_eq!(app.mini.size(), mini::MAX_WINDOW_SIZE);
+    Ok(())
+}
+
+#[test]
+fn mini_player_window_is_single_instance_and_uses_shared_state() -> anyhow::Result<()> {
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    app.mini.window = None;
+    app.queue = [QueueItem::Direct(Source::StereoCheck)]
+        .into_iter()
+        .collect();
+    let _ = app.update(Message::OpenMiniPlayer);
+    let first = app.mini.window.expect("mini window id");
+    let _ = app.update(Message::OpenMiniPlayer);
+    assert_eq!(app.mini.window, Some(first));
+    let main = iced::window::Id::unique();
+    let _ = app.update(Message::WindowCloseRequested(main));
+    assert_eq!(app.mini.window, Some(first));
+    let _ = app.update(Message::CloseMiniPlayer);
+    assert_eq!(app.mini.window, Some(first));
+    let _ = app.update(Message::WindowClosed(first));
+    assert!(app.mini.window.is_none());
+    Ok(())
+}
+
+#[test]
+fn mini_player_mute_round_trips_the_existing_volume() -> anyhow::Result<()> {
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    assert_eq!(app.effective_volume(), 65);
+    let _ = app.update(Message::ToggleMute);
+    assert!(app.muted);
+    assert_eq!(app.effective_volume(), 0);
+    let _ = app.update(Message::Volume(40));
+    assert!(!app.muted);
+    assert_eq!(app.effective_volume(), 40);
+    let _ = app.update(Message::Volume(0));
+    assert_eq!(app.effective_volume(), 0);
+    let _ = app.update(Message::ToggleMute);
+    assert!(!app.muted);
+    assert_eq!(app.volume, 40);
+    let _ = app.update(Message::ToggleMute);
+    assert_eq!(app.effective_volume(), 0);
+    let _ = app.update(Message::ToggleMute);
+    assert_eq!(app.effective_volume(), 40);
+    Ok(())
+}
+
+#[test]
+fn mini_player_renders_long_metadata_and_missing_artwork() -> anyhow::Result<()> {
+    use iced_runtime::{
+        UserInterface,
+        core::{clipboard, mouse, renderer::Headless},
+    };
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.mini = mini::Mini::default();
+    app.mini.window = Some(iced::window::Id::unique());
+    app.queue = [QueueItem::Direct(Source::StereoCheck)]
+        .into_iter()
+        .collect();
+    app.artwork.details = Some(artwork::Details {
+        title: Some(
+            "An exceptionally long track title that has to fit inside the compact mini player without overflowing the layout"
+                .into(),
+        ),
+        artist: Some(
+            "An exceptionally long artist name that should be truncated instead of wrapping onto a second line"
+                .into(),
+        ),
+        ..Default::default()
+    });
+    let mut renderer = iced::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(13.),
+        Some("tiny-skia"),
+    ))
+    .expect("test renderer");
+    for size in [
+        mini::MIN_WINDOW_SIZE,
+        mini::WINDOW_SIZE,
+        mini::MAX_WINDOW_SIZE,
+    ] {
+        let _ = app.mini.resized(size);
+        for track in [true, false] {
+            if !track {
+                app.queue = std::iter::empty::<QueueItem>().collect();
+                app.artwork.details = None;
+            }
+            let mut ui =
+                UserInterface::build(app.mini_view(), size, Default::default(), &mut renderer);
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            ui.draw(
+                &mut renderer,
+                &app.theme,
+                &iced::advanced::renderer::Style {
+                    text_color: material::TEXT,
+                },
+                mouse::Cursor::Unavailable,
+            );
+        }
+    }
+    let _ = app.update(Message::ToggleMiniLyrics);
+    assert_eq!(app.mini.mode(), mini::MiniMode::Lyrics);
+    for size in [
+        mini::MIN_WINDOW_SIZE,
+        mini::WINDOW_SIZE,
+        mini::MAX_WINDOW_SIZE,
+    ] {
+        let _ = app.mini.resized(size);
+        let mut ui = UserInterface::build(app.mini_view(), size, Default::default(), &mut renderer);
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        ui.draw(
+            &mut renderer,
+            &app.theme,
+            &iced::advanced::renderer::Style {
+                text_color: material::TEXT,
+            },
+            mouse::Cursor::Unavailable,
+        );
+    }
+    Ok(())
+}

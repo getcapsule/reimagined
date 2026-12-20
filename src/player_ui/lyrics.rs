@@ -18,6 +18,7 @@ use std::{
 
 mod edge_blur;
 mod engine;
+mod mini;
 mod motion;
 
 const SCROLLBAR_WIDTH: f32 = 8.;
@@ -292,6 +293,7 @@ impl Pane {
         if reset_scroll {
             self.scrolling.cancel();
             self.scrolling.spring.jump(0.);
+            self.focus_center.jump(0.);
             self.focus.clear();
             self.word_focus = None;
             self.revision += 1;
@@ -737,7 +739,7 @@ fn word_highlight_with_duration(position_ms: i128, word_ms: u64, duration_ms: f3
 
 impl super::App {
     pub(super) fn sync_lyrics(&mut self) -> Task<super::Message> {
-        if !self.screen.shows_lyrics() {
+        if !self.screen.shows_lyrics() && !self.mini.lyrics_active() {
             return self.lyrics.close().map(super::Message::Lyrics);
         }
         let show = self.lyrics.show().map(super::Message::Lyrics);

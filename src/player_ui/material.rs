@@ -1,6 +1,6 @@
 mod controls;
 #[path = "material/rim.rs"]
-mod rim;
+pub(super) mod rim;
 pub(super) use controls::{range, select, select_menu, switch, timeline, volume};
 
 use iced::{Border, Color, Element, Font, Length, Padding, Theme, widget::container};

@@ -11,6 +11,9 @@ mod frame;
 mod library;
 mod lyrics;
 mod material;
+mod mini;
+#[cfg(windows)]
+mod mini_frame;
 mod motion;
 mod playlists;
 mod search;
@@ -18,7 +21,7 @@ mod skeleton;
 use capsule::library::Track;
 use capsule::library::playlists::SavedTrack;
 use capsule::queue::Queue;
-use iced::{Color, Element, Size, Subscription, Task, Theme};
+use iced::{Color, Element, Size, Subscription, Task, Theme, window};
 use std::{path::PathBuf, time::Duration};
 
 pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static) -> iced::Result {
@@ -35,6 +38,7 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
     );
     let paths: Vec<_> = paths.collect();
     let boot = move || {
+        let (_, open) = window::open(main_window_settings());
         let mut app = App::new(
             theme.clone(),
             player.clone(),
@@ -46,18 +50,33 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
         {
             app.artwork.attach_service(std::sync::Arc::new(service));
         }
+        let window = open.then(|_| {
+            #[cfg(windows)]
+            {
+                frame::install()
+            }
+            #[cfg(not(windows))]
+            {
+                Task::none()
+            }
+        });
         let task = Task::batch([
+            window,
             load_devices(OutputDevice::available),
             app.sync_art(),
             app.discover.refresh(app.youtube.clone()),
             app.library.update(library::Msg::Open).map(Message::Library),
-            #[cfg(windows)]
-            frame::install(),
         ]);
         (app, task)
     };
-    iced::application(boot, App::update, App::view)
-        .title("capsule")
+    iced::daemon(boot, App::update, App::daemon_view)
+        .title(|app: &App, window| {
+            if app.mini.window == Some(window) {
+                String::from("Capsule Mini Player")
+            } else {
+                String::from("capsule")
+            }
+        })
         .settings(iced::Settings {
             default_text_size: iced::Pixels(13.),
             antialiasing: true,
@@ -65,27 +84,31 @@ pub(super) fn run(player: Player, paths: impl Iterator<Item = PathBuf> + 'static
         })
         .font(include_bytes!("../assets/fonts/Manrope.ttf").as_slice())
         .default_font(material::TYPE)
-        .theme(|app: &App| app.theme.clone())
+        .theme(|app: &App, _| app.theme.clone())
         .style(|_, theme| iced::theme::Style {
-            background_color: background::BASE,
+            background_color: Color::TRANSPARENT,
             text_color: theme.palette().text,
-        })
-        .window(iced::window::Settings {
-            size: WINDOW_SIZE,
-            transparent: false,
-            decorations: !cfg!(windows),
-            icon: image::load_from_memory(include_bytes!("../assets/logo.png"))
-                .ok()
-                .and_then(|img| {
-                    let rgba = img.thumbnail(48, 48).to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    iced::window::icon::from_rgba(rgba.into_raw(), w, h).ok()
-                }),
-            min_size: Some(Size::new(570.0, 445.0)),
-            ..Default::default()
         })
         .subscription(App::subscription)
         .run()
+}
+
+fn main_window_settings() -> window::Settings {
+    window::Settings {
+        size: WINDOW_SIZE,
+        transparent: false,
+        decorations: !cfg!(windows),
+        icon: image::load_from_memory(include_bytes!("../assets/logo.png"))
+            .ok()
+            .and_then(|img| {
+                let rgba = img.thumbnail(48, 48).to_rgba8();
+                let (w, h) = rgba.dimensions();
+                window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+            }),
+        min_size: Some(Size::new(570.0, 445.0)),
+        exit_on_close_request: false,
+        ..Default::default()
+    }
 }
 
 const WINDOW_SIZE: Size = Size::new(1080., 740.);
@@ -215,6 +238,7 @@ struct App {
     request_start: usize,
     skipped: std::collections::BTreeMap<usize, String>,
     artwork: artwork::Artwork,
+    mini: mini::Mini,
     appearance: material::Appearance,
     appearance_error: Option<String>,
     presence: DiscordPresence,
@@ -235,6 +259,8 @@ struct App {
     devices: Vec<OutputDevice>,
     device: OutputDevice,
     volume: u8,
+    mute_restore: u8,
+    muted: bool,
     scrub: Option<f32>,
 }
 
@@ -262,6 +288,25 @@ enum Message {
     Window(frame::Action),
     #[cfg(windows)]
     FrameUnavailable,
+    WindowResized(window::Id, Size),
+    WindowMoved(window::Id, iced::Point),
+    WindowClosed(window::Id),
+    WindowCloseRequested(window::Id),
+    WindowUnfocused(window::Id),
+    OpenMiniPlayer,
+    #[cfg(windows)]
+    MiniOpened(window::Id),
+    #[cfg(windows)]
+    MiniBackdrop(window::Id, bool),
+    CloseMiniPlayer,
+    ShowMainWindow,
+    MiniDrag,
+    MiniResize(window::Direction),
+    MiniPersist(u64),
+    ToggleMiniLyrics,
+    ToggleMiniVolume,
+    CloseMiniVolume,
+    ToggleMute,
     ShowLibrary,
     ShowPlaylists,
     SaveQueue,
@@ -352,6 +397,7 @@ impl App {
             request_start: 0,
             skipped: Default::default(),
             artwork: Default::default(),
+            mini: mini::Mini::load(),
             appearance: material::Appearance::load(),
             appearance_error: None,
             presence: DiscordPresence::start(preference.enabled),
@@ -374,6 +420,8 @@ impl App {
             device: OutputDevice::System,
             devices,
             volume: 65,
+            mute_restore: 65,
+            muted: false,
             scrub: None,
         };
         if app.queue.current().is_some() {
@@ -408,11 +456,21 @@ impl App {
             self.device.clone(),
             offset,
             playing,
-            self.volume,
+            self.effective_volume(),
         ) {
             Ok(playback) => Transport::Opening { playback, playing },
             Err(e) => Transport::Failed(e.to_string()),
         };
+    }
+
+    fn effective_volume(&self) -> u8 {
+        if self.muted { 0 } else { self.volume }
+    }
+
+    fn apply_volume(&self) {
+        if let Some(playback) = self.active() {
+            playback.set_volume(self.effective_volume());
+        }
     }
 
     fn active(&self) -> Option<&Playback> {
@@ -611,6 +669,36 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::WindowMoved(id, position) = message {
+            if self.mini.window == Some(id) {
+                return self.mini.moved(position);
+            }
+            return Task::none();
+        }
+        if let Message::MiniPersist(revision) = message {
+            self.mini.persist_if_current(revision);
+            return Task::none();
+        }
+        if let Message::WindowClosed(id) = message {
+            return self.window_closed(id);
+        }
+        if let Message::WindowCloseRequested(id) = message {
+            return self.close_requested(id);
+        }
+        if let Message::WindowUnfocused(id) = message {
+            if self.mini.window == Some(id) {
+                self.mini.volume_open = false;
+                return Task::none();
+            }
+            return self.update(Message::CloseMenu);
+        }
+        let message = match message {
+            Message::WindowResized(id, size) if self.mini.window == Some(id) => {
+                return self.mini.resized(size);
+            }
+            Message::WindowResized(_, size) => Message::Resize(size),
+            other => other,
+        };
         if let Message::MotionPointer(key, pointer) = message {
             self.motion.pointer(key, pointer, std::time::Instant::now());
             return Task::none();
@@ -618,6 +706,7 @@ impl App {
         if let Message::Frame(now) = message {
             let rail_was_moving = self.motion.rail.active();
             self.motion.step(now);
+            self.mini.frame(now);
             if !self.screen.shows_lyrics()
                 && !self.motion.views[Screen::Lyrics as usize].active()
                 && !self.motion.views[Screen::SplitPlayer as usize].active()
@@ -734,6 +823,10 @@ impl App {
             .and_then(|dir| Ok(next.save(&dir)?))
             .err()
             .map(|e| format!("Could not save appearance: {e}"));
+        #[cfg(windows)]
+        if let Some(id) = self.mini.window {
+            return Task::done(Message::MiniBackdrop(id, next.backdrop()));
+        }
         Task::none()
     }
 
@@ -741,6 +834,43 @@ impl App {
         self.poll();
         match message {
             Message::Frame(_) | Message::MotionPointer(_, _) => {}
+            Message::WindowResized(_, _)
+            | Message::WindowMoved(_, _)
+            | Message::WindowClosed(_)
+            | Message::WindowCloseRequested(_)
+            | Message::WindowUnfocused(_)
+            | Message::MiniPersist(_) => {}
+            Message::OpenMiniPlayer => return self.open_mini(),
+            #[cfg(windows)]
+            Message::MiniOpened(id) => {
+                if self.mini.window == Some(id) {
+                    return mini_frame::apply(id, self.appearance.backdrop());
+                }
+            }
+            #[cfg(windows)]
+            Message::MiniBackdrop(id, backdrop) => {
+                if self.mini.window == Some(id) {
+                    return mini_frame::apply(id, backdrop);
+                }
+            }
+            Message::CloseMiniPlayer => return self.close_mini(),
+            Message::ShowMainWindow => return self.show_main(),
+            Message::MiniDrag => return self.mini_drag(),
+            Message::MiniResize(direction) => return self.mini_resize(direction),
+            Message::ToggleMiniLyrics => return self.toggle_mini_lyrics(),
+            Message::ToggleMiniVolume => return self.toggle_mini_volume(),
+            Message::CloseMiniVolume => return self.close_mini_volume(),
+            Message::ToggleMute => {
+                if self.muted || self.volume == 0 {
+                    self.muted = false;
+                    if self.volume == 0 {
+                        self.volume = self.mute_restore.max(1);
+                    }
+                } else {
+                    self.muted = true;
+                }
+                self.apply_volume();
+            }
             Message::Lyrics(msg) => return self.lyrics.update(msg).map(Message::Lyrics),
             Message::ShowLyrics => {
                 self.screen = if self.screen == Screen::Lyrics {
@@ -932,7 +1062,12 @@ impl App {
             }
             Message::AudioSettings => self.screen = Screen::Audio,
             #[cfg(windows)]
-            Message::Window(action) => return frame::perform(action),
+            Message::Window(action) => {
+                return match action {
+                    frame::Action::Close => self.request_main_close(),
+                    action => frame::perform(action),
+                };
+            }
             Message::ShowDiscover => self.screen = Screen::Discover,
             Message::Discover(msg) => return self.discover.update(msg),
             Message::RefreshDiscover => return self.discover.refresh(self.youtube.clone()),
@@ -1100,9 +1235,11 @@ impl App {
             }
             Message::Volume(volume) => {
                 self.volume = volume;
-                if let Some(playback) = self.active() {
-                    playback.set_volume(volume);
+                self.muted = false;
+                if volume > 0 {
+                    self.mute_restore = volume;
                 }
+                self.apply_volume();
             }
             Message::Scrub(value) => self.scrub = Some(value),
             Message::Seek => {
@@ -1143,22 +1280,34 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let dismiss = if self.menu.is_some()
-            || self.dock_popup.is_some()
-            || self.playlist_picker.is_some()
-        {
-            iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                    ..
+        let dismiss =
+            if self.menu.is_some() || self.dock_popup.is_some() || self.playlist_picker.is_some() {
+                iced::event::listen_with(|event, _, id| match event {
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                        ..
+                    }) => Some(Message::CloseMenu),
+                    iced::Event::Window(iced::window::Event::Unfocused) => {
+                        Some(Message::WindowUnfocused(id))
+                    }
+                    _ => None,
                 })
-                | iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::CloseMenu),
-                _ => None,
-            })
-        } else {
-            Subscription::none()
-        };
-        let resize = iced::window::resize_events().map(|(_, size)| Message::Resize(size));
+            } else {
+                Subscription::none()
+            };
+        let resize = iced::event::listen_with(|event, _, id| match event {
+            iced::Event::Window(iced::window::Event::Resized(size)) => {
+                Some(Message::WindowResized(id, size))
+            }
+            iced::Event::Window(iced::window::Event::Moved(position)) => {
+                Some(Message::WindowMoved(id, position))
+            }
+            iced::Event::Window(iced::window::Event::Closed) => Some(Message::WindowClosed(id)),
+            iced::Event::Window(iced::window::Event::CloseRequested) => {
+                Some(Message::WindowCloseRequested(id))
+            }
+            _ => None,
+        });
         let resize = Subscription::batch([
             resize,
             dismiss,
@@ -1171,6 +1320,7 @@ impl App {
         let frames = if self.motion.active()
             || self.ambient.active()
             || self.lyrics.animating()
+            || self.mini.animating()
             || (self.screen == Screen::Discover && self.discover.animating())
         {
             iced::window::frames().map(Message::Frame)
@@ -1188,6 +1338,14 @@ impl App {
             resize,
             iced::time::every(Duration::from_millis(period)).map(|_| Message::Tick),
         ])
+    }
+
+    pub(super) fn daemon_view(&self, window: window::Id) -> Element<'_, Message> {
+        if self.mini.window == Some(window) {
+            self.mini_view()
+        } else {
+            self.view()
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
