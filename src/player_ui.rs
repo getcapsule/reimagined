@@ -6,6 +6,7 @@ mod background;
 mod context;
 mod discover;
 mod dock;
+mod equalizer;
 #[cfg(windows)]
 mod frame;
 mod library;
@@ -239,6 +240,7 @@ struct App {
     skipped: std::collections::BTreeMap<usize, String>,
     artwork: artwork::Artwork,
     mini: mini::Mini,
+    equalizer: equalizer::Equalizer,
     appearance: material::Appearance,
     appearance_error: Option<String>,
     presence: DiscordPresence,
@@ -316,6 +318,13 @@ enum Message {
     AutoplayNext,
     AutoplayLoaded(u64, Option<capsule::providers::youtube::RadioPage>),
     AudioSettings,
+    EqualizerEnabled(bool),
+    EqualizerPreventClipping(bool),
+    EqualizerPreset(equalizer::Preset),
+    EqualizerBand(usize, f32),
+    EqualizerBandReset(usize),
+    EqualizerResetAll,
+    EqualizerCommit,
     CloseMenu,
     TrackMenu(SavedTrack, iced::Point),
     QueueMenu(usize, iced::Point),
@@ -376,6 +385,8 @@ impl App {
         devices: Vec<OutputDevice>,
     ) -> Self {
         let preference = Preference::load();
+        let equalizer = equalizer::Equalizer::load();
+        player.set_equalizer(&equalizer.settings());
         let mut app = App {
             theme,
             motion: motion::Motion::default(),
@@ -398,6 +409,7 @@ impl App {
             skipped: Default::default(),
             artwork: Default::default(),
             mini: mini::Mini::load(),
+            equalizer,
             appearance: material::Appearance::load(),
             appearance_error: None,
             presence: DiscordPresence::start(preference.enabled),
@@ -471,6 +483,10 @@ impl App {
         if let Some(playback) = self.active() {
             playback.set_volume(self.effective_volume());
         }
+    }
+
+    fn apply_equalizer(&self) {
+        self.player.set_equalizer(&self.equalizer.settings());
     }
 
     fn active(&self) -> Option<&Playback> {
@@ -1061,6 +1077,42 @@ impl App {
                 self.appearance_error = Some("Could not configure window controls.".into());
             }
             Message::AudioSettings => self.screen = Screen::Audio,
+            Message::EqualizerEnabled(enabled) => {
+                if self.equalizer.set_enabled(enabled) {
+                    self.apply_equalizer();
+                    self.equalizer.persist();
+                }
+            }
+            Message::EqualizerPreventClipping(prevent) => {
+                if self.equalizer.set_prevent_clipping(prevent) {
+                    self.apply_equalizer();
+                    self.equalizer.persist();
+                }
+            }
+            Message::EqualizerPreset(preset) => {
+                if self.equalizer.select_preset(preset) {
+                    self.apply_equalizer();
+                    self.equalizer.persist();
+                }
+            }
+            Message::EqualizerBand(index, gain) => {
+                if self.equalizer.set_band(index, gain) {
+                    self.apply_equalizer();
+                }
+            }
+            Message::EqualizerBandReset(index) => {
+                if self.equalizer.reset_band(index) {
+                    self.apply_equalizer();
+                    self.equalizer.persist();
+                }
+            }
+            Message::EqualizerResetAll => {
+                if self.equalizer.reset_all() {
+                    self.apply_equalizer();
+                    self.equalizer.persist();
+                }
+            }
+            Message::EqualizerCommit => self.equalizer.persist(),
             #[cfg(windows)]
             Message::Window(action) => {
                 return match action {

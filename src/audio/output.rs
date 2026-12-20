@@ -1,6 +1,9 @@
 mod render;
 
-use super::{AudioError, Meters};
+use super::{
+    AudioError, Meters,
+    equalizer::{EqualizerParams, EqualizerProcessor},
+};
 use cpal::{
     FromSample, SampleFormat, SizedSample, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -61,7 +64,11 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub(super) fn new(choice: &OutputDevice, meters: Arc<Meters>) -> Result<Self, AudioError> {
+    pub(super) fn new(
+        choice: &OutputDevice,
+        meters: Arc<Meters>,
+        equalizer: Arc<EqualizerParams>,
+    ) -> Result<Self, AudioError> {
         let device = choice.resolve()?;
         let supported = device.default_output_config()?;
         let config = supported.config();
@@ -72,17 +79,17 @@ impl Output {
         }
         let (producer, consumer) = HeapRb::new((rate as usize / 8).max(1) * channels).split();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => build::<f32>(&device, &config, consumer, meters),
-            SampleFormat::F64 => build::<f64>(&device, &config, consumer, meters),
-            SampleFormat::I8 => build::<i8>(&device, &config, consumer, meters),
-            SampleFormat::I16 => build::<i16>(&device, &config, consumer, meters),
-            SampleFormat::I24 => build::<cpal::I24>(&device, &config, consumer, meters),
-            SampleFormat::I32 => build::<i32>(&device, &config, consumer, meters),
-            SampleFormat::I64 => build::<i64>(&device, &config, consumer, meters),
-            SampleFormat::U8 => build::<u8>(&device, &config, consumer, meters),
-            SampleFormat::U16 => build::<u16>(&device, &config, consumer, meters),
-            SampleFormat::U32 => build::<u32>(&device, &config, consumer, meters),
-            SampleFormat::U64 => build::<u64>(&device, &config, consumer, meters),
+            SampleFormat::F32 => build::<f32>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::F64 => build::<f64>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::I8 => build::<i8>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::I16 => build::<i16>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::I24 => build::<cpal::I24>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::I32 => build::<i32>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::I64 => build::<i64>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::U8 => build::<u8>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::U16 => build::<u16>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::U32 => build::<u32>(&device, &config, consumer, meters, equalizer),
+            SampleFormat::U64 => build::<u64>(&device, &config, consumer, meters, equalizer),
             _ => {
                 return Err(AudioError::Unsupported(
                     "Unsupported audio device sample format",
@@ -121,14 +128,22 @@ fn build<T: SizedSample + FromSample<f32>>(
     config: &StreamConfig,
     mut consumer: HeapCons<f32>,
     meters: Arc<Meters>,
+    equalizer: Arc<EqualizerParams>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let errors = Arc::clone(&meters);
     let channels = usize::from(config.channels);
     let rate = config.sample_rate.0;
+    let mut equalizer = EqualizerProcessor::new(equalizer, rate, channels);
     device.build_output_stream(
         config,
         move |out: &mut [T], info| {
-            let consumed = render::render(out, consumer.pop_iter(), meters.volume.load(Relaxed));
+            let consumed = render::render(
+                out,
+                consumer.pop_iter(),
+                meters.volume.load(Relaxed),
+                &mut equalizer,
+                channels,
+            );
             if consumed > 0 {
                 let stamp = info.timestamp();
                 let latency = stamp

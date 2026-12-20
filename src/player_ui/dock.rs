@@ -510,6 +510,11 @@ impl App {
         } else {
             spring.value().clamp(0., 1.)
         };
+        let appearance = if passive {
+            self.appearance.without_backdrop()
+        } else {
+            self.appearance
+        };
         let body = match screen {
             Screen::Discover => self.discover.view(pane_width),
             Screen::Player => self.listening_room(pane_width),
@@ -518,13 +523,14 @@ impl App {
                 self.lyrics
                     .view(pane_width, self.window_size.height, &self.motion, opacity)
             }
-            Screen::Library => self.library.view(self.appearance).map(Message::Library),
+            Screen::Library => self.library.view(appearance).map(Message::Library),
             Screen::Playlists => self.playlists.view(&self.logo).map(Message::Playlists),
             Screen::Settings => self.settings(),
             Screen::Audio => material::scrollable(
                 column![
                     text("Audio").size(23).font(material::HEADING),
-                    self.audio_controls()
+                    self.audio_controls(),
+                    self.equalizer.view(appearance),
                 ]
                 .spacing(18),
             )

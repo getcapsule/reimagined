@@ -111,6 +111,13 @@ impl Appearance {
         self.glass() && self.blur
     }
 
+    pub(super) fn without_backdrop(self) -> Self {
+        Self {
+            blur: false,
+            ..self
+        }
+    }
+
     pub(super) fn load() -> Self {
         capsule::library::data_dir()
             .ok()
@@ -377,6 +384,9 @@ mod tests {
             Appearance::new(value).save(dir.path())?;
             assert_eq!(Appearance::read(dir.path()).percent(), value);
         }
+        let passive = Appearance::default().without_backdrop();
+        assert_eq!(passive.percent(), Appearance::default().percent());
+        assert!(!passive.backdrop());
         Ok(())
     }
 }

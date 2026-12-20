@@ -2065,3 +2065,29 @@ fn mini_player_renders_long_metadata_and_missing_artwork() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn equalizer_messages_update_shared_audio_settings() -> anyhow::Result<()> {
+    let mut app = App::new(
+        Theme::Dark,
+        Player::new()?,
+        std::iter::empty(),
+        vec![OutputDevice::System],
+    );
+    app.equalizer = equalizer::Equalizer::default();
+    let _ = app.update(Message::EqualizerPreset(equalizer::Preset::Rock));
+    assert_eq!(app.player.equalizer_settings(), app.equalizer.settings());
+    assert!(app.player.equalizer_settings().gains[0] > 0.0);
+    let _ = app.update(Message::EqualizerBand(2, 7.5));
+    assert_eq!(app.player.equalizer_settings().gains[2], 7.5);
+    assert_eq!(app.equalizer.settings().gains[2], 7.5);
+    let _ = app.update(Message::EqualizerBandReset(2));
+    assert_eq!(app.player.equalizer_settings().gains[2], 0.0);
+    let _ = app.update(Message::EqualizerEnabled(false));
+    assert!(!app.player.equalizer_settings().enabled);
+    let _ = app.update(Message::EqualizerPreventClipping(false));
+    assert!(!app.player.equalizer_settings().prevent_clipping);
+    let _ = app.update(Message::EqualizerResetAll);
+    assert_eq!(app.player.equalizer_settings().gains, [0.0; 10]);
+    Ok(())
+}

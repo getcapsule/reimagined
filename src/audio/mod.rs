@@ -1,5 +1,6 @@
 mod convert;
 mod decode;
+mod equalizer;
 mod http;
 mod imported;
 mod output;
@@ -12,6 +13,8 @@ mod tests;
 
 use convert::Converter;
 use decode::Reader;
+use equalizer::EqualizerParams;
+pub use equalizer::{EQUALIZER_BANDS_HZ, EQUALIZER_MAX_GAIN_DB, EqualizerSettings};
 pub use imported::ImportedSource;
 use output::Output;
 pub use output::OutputDevice;
@@ -137,6 +140,7 @@ impl Playback {
 
 struct Open {
     sources: sequence::Sources,
+    equalizer: Arc<EqualizerParams>,
     device: OutputDevice,
     offset: Duration,
     playing: bool,
@@ -162,6 +166,7 @@ struct Commands {
 pub struct Player {
     commands: Arc<Mutex<Commands>>,
     wake: SyncSender<()>,
+    equalizer: Arc<EqualizerParams>,
 }
 
 impl Player {
@@ -170,10 +175,15 @@ impl Player {
         let commands = Arc::new(Mutex::new(Commands::default()));
         let shared = commands.clone();
         let decoders = DecoderPool::new()?;
+        let equalizer = Arc::new(EqualizerParams::default());
         thread::Builder::new()
             .name("capsule-audio".into())
             .spawn(move || worker(inbox, &shared, decoders))?;
-        Ok(Self { commands, wake })
+        Ok(Self {
+            commands,
+            wake,
+            equalizer,
+        })
     }
 
     pub fn open(
@@ -198,10 +208,12 @@ impl Player {
         let (events, receiver) = mpsc::channel();
         let meters = Arc::new(Meters::default());
         meters.volume.store(volume.min(100), Relaxed);
+        let equalizer = Arc::clone(&self.equalizer);
         self.send(|commands| {
             commands.playing = None;
             commands.replacement = Replacement::Open(Open {
                 sources: Box::new(sources.map(|source| Box::new(source) as Box<dyn AudioSource>)),
+                equalizer,
                 device,
                 offset,
                 playing,
@@ -227,6 +239,14 @@ impl Player {
         })
     }
 
+    pub fn set_equalizer(&self, settings: &EqualizerSettings) {
+        self.equalizer.set(settings);
+    }
+
+    pub fn equalizer_settings(&self) -> EqualizerSettings {
+        self.equalizer.snapshot()
+    }
+
     fn send(&self, update: impl FnOnce(&mut Commands)) -> Result<(), AudioError> {
         let mut commands = self.commands.lock().map_err(|_| AudioError::Disconnected)?;
         update(&mut commands);
@@ -239,6 +259,7 @@ impl Player {
 
 struct Session {
     producer: Producer,
+    equalizer: Arc<EqualizerParams>,
     device: OutputDevice,
     boundaries: VecDeque<(u64, TrackInfo)>,
     output: Option<Output>,
@@ -263,6 +284,7 @@ impl Session {
         let producer = decoders.submit(request.sources, request.offset, request.events.clone());
         Self {
             producer,
+            equalizer: request.equalizer,
             device: request.device,
             boundaries: VecDeque::new(),
             output: None,
@@ -293,7 +315,11 @@ impl Session {
     fn prepare(&mut self) -> Result<Progress, AudioError> {
         match self.producer.blocks.try_recv() {
             Ok(Decode::Prepared) => {
-                let output = Output::new(&self.device, self.meters.clone())?;
+                let output = Output::new(
+                    &self.device,
+                    self.meters.clone(),
+                    Arc::clone(&self.equalizer),
+                )?;
                 self.meters.rate.store(output.rate, Relaxed);
                 self.producer
                     .format
