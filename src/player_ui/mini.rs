@@ -283,7 +283,7 @@ impl Mini {
     }
 
     fn window_settings(placement: MiniPlacement, backdrop: bool) -> window::Settings {
-        let mut settings = window::Settings {
+        let settings = window::Settings {
             size: placement.size,
             position: placement
                 .position
@@ -299,11 +299,13 @@ impl Mini {
             ..Default::default()
         };
         #[cfg(windows)]
-        {
+        let settings = {
+            let mut settings = settings;
             settings.platform_specific.skip_taskbar = true;
             settings.platform_specific.corner_preference =
                 window::settings::platform::CornerPreference::Round;
-        }
+            settings
+        };
         settings
     }
 }
@@ -464,6 +466,7 @@ impl App {
         iced::Task::none()
     }
 
+    #[cfg(windows)]
     pub(super) fn request_main_close(&mut self) -> iced::Task<Message> {
         self.mini.persist();
         let close_mini = self
