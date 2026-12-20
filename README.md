@@ -23,6 +23,8 @@ Capsule is a music player built with Rust and Iced.
 ## Preview 
 ![preview](./assets/preview.png)
 
+[Watch the Capsule launch video](./assets/Capsule_Official_Launch.mp4)
+
 </div>
 
 ## Getting started
