@@ -5,10 +5,10 @@ pub use radio::{RadioCursor, RadioPage, RadioSeed, album_cover};
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use yt_dlp::executor::Executor;
@@ -66,7 +66,12 @@ pub fn is_album_cover_url(source: &str) -> bool {
         url.scheme() == "https"
             && matches!(
                 url.host_str(),
-                Some("lh3.googleusercontent.com" | "lh3.google.com")
+                Some(
+                    "lh3.googleusercontent.com"
+                        | "lh3.google.com"
+                        | "yt3.googleusercontent.com"
+                        | "yt3.google.com"
+                )
             )
             && url.username().is_empty()
             && url.password().is_none()
@@ -79,12 +84,56 @@ pub struct Track {
     pub id: VideoId,
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub album: Option<String>,
     pub thumbnail: Option<String>,
     pub duration: Option<Duration>,
 }
-#[derive(Default)]
 pub struct Youtube {
     install: tokio::sync::Mutex<()>,
+    config: tokio::sync::Mutex<Option<MusicClient>>,
+    search_cache: StdMutex<SearchCache>,
+}
+#[derive(Debug, Clone)]
+pub(super) struct MusicClient {
+    pub version: String,
+    pub visitor: Option<String>,
+}
+#[derive(Default)]
+struct SearchCache {
+    entries: HashMap<(String, usize), (Instant, Vec<Track>)>,
+}
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
+const SEARCH_CACHE_CAPACITY: usize = 64;
+impl SearchCache {
+    fn get(&self, key: &(String, usize)) -> Option<Vec<Track>> {
+        let (saved, tracks) = self.entries.get(key)?;
+        (saved.elapsed() < SEARCH_CACHE_TTL).then(|| tracks.clone())
+    }
+    fn insert(&mut self, key: (String, usize), tracks: Vec<Track>) {
+        self.entries
+            .retain(|_, (saved, _)| saved.elapsed() < SEARCH_CACHE_TTL);
+        if self.entries.len() >= SEARCH_CACHE_CAPACITY
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (saved, _))| *saved)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (Instant::now(), tracks));
+    }
+}
+impl Default for Youtube {
+    fn default() -> Self {
+        Self {
+            install: tokio::sync::Mutex::new(()),
+            config: tokio::sync::Mutex::new(None),
+            search_cache: StdMutex::new(SearchCache::default()),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Entry {
@@ -131,6 +180,7 @@ impl Entry {
                 .or_else(|| self.uploader.filter(|artist| !artist.trim().is_empty()))
                 .or_else(|| self.channel.filter(|artist| !artist.trim().is_empty()))
                 .unwrap_or_default(),
+            album: None,
             thumbnail: self
                 .thumbnail
                 .or_else(|| self.thumbnails.last().map(|t| t.url.clone())),
@@ -169,8 +219,48 @@ impl Youtube {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let songs = music::search(self, query, limit).await?;
-        music::metadata(songs).await
+        self.search_tracks(query, limit).await
+    }
+    pub(crate) async fn search_tracks(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Track>, Error> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = (query.trim().to_lowercase(), limit.clamp(1, 24));
+        if let Ok(cache) = self.search_cache.lock()
+            && let Some(tracks) = cache.get(&key)
+        {
+            return Ok(tracks);
+        }
+        let tracks = music::search_tracks(self, query, limit).await?;
+        if let Ok(mut cache) = self.search_cache.lock() {
+            cache.insert(key, tracks.clone());
+        }
+        Ok(tracks)
+    }
+    pub(super) async fn client_config(&self) -> Result<MusicClient, Error> {
+        let mut config = self.config.lock().await;
+        if let Some(config) = config.as_ref() {
+            return Ok(config.clone());
+        }
+        let response = http_client()
+            .get("https://music.youtube.com/")
+            .send()
+            .await?
+            .error_for_status()?;
+        let html = response.text().await?;
+        let version = config_value(&html, "INNERTUBE_CLIENT_VERSION").ok_or_else(|| {
+            Error::Unavailable("YouTube Music client configuration is unavailable.".into())
+        })?;
+        let client = MusicClient {
+            version,
+            visitor: config_value(&html, "VISITOR_DATA"),
+        };
+        *config = Some(client.clone());
+        Ok(client)
     }
     async fn prepare(&self) -> Result<(), Error> {
         let _guard = self.install.lock().await;
@@ -222,6 +312,34 @@ impl Youtube {
             .collect())
     }
 }
+
+pub(super) fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(12))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(60))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+pub(super) fn config_value(html: &str, key: &str) -> Option<String> {
+    html.match_indices(&format!("\"{key}\""))
+        .find_map(|(index, field)| {
+            let value = html[index + field.len()..].trim_start().strip_prefix(':')?;
+            serde_json::Deserializer::from_str(value)
+                .into_iter::<String>()
+                .next()?
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+}
+
 fn runtime() -> Option<(&'static str, PathBuf)> {
     for name in ["deno", "node"] {
         let executable = if cfg!(windows) {
@@ -262,10 +380,9 @@ async fn prepare_runtime() -> Result<(), Error> {
     };
     let url =
         format!("https://github.com/denoland/deno/releases/latest/download/deno-{target}.zip");
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()?
+    let response = http_client()
         .get(url)
+        .timeout(Duration::from_secs(90))
         .send()
         .await?
         .error_for_status()?;
@@ -472,21 +589,18 @@ pub async fn discover(provider: Arc<Youtube>) -> Result<Vec<Track>, Error> {
         "FKA twigs",
     ];
     fastrand::shuffle(&mut artists);
-    let (a, b, c) = tokio::join!(
-        music::search(&provider, artists[0], 8),
-        music::search(&provider, artists[1], 8),
-        music::search(&provider, artists[2], 8)
+    let (a, b, c, d) = tokio::join!(
+        provider.search_tracks(artists[0], 10),
+        provider.search_tracks(artists[1], 10),
+        provider.search_tracks(artists[2], 10),
+        provider.search_tracks(artists[3], 10)
     );
     let mut songs = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut last_error = None;
-    for result in [a, b, c] {
+    for result in [a, b, c, d] {
         match result {
-            Ok(tracks) => songs.extend(
-                tracks
-                    .into_iter()
-                    .filter(|t| seen.insert(t.id().as_str().to_owned())),
-            ),
+            Ok(tracks) => songs.extend(tracks.into_iter().filter(|t| seen.insert(t.id.clone()))),
             Err(error) => last_error = Some(error),
         }
     }
@@ -499,7 +613,7 @@ pub async fn discover(provider: Arc<Youtube>) -> Result<Vec<Track>, Error> {
     }
     fastrand::shuffle(&mut songs);
     songs.truncate(24);
-    music::metadata(songs).await
+    Ok(songs)
 }
 
 #[cfg(test)]

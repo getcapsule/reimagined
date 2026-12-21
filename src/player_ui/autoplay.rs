@@ -381,6 +381,7 @@ mod tests {
             id: id.to_owned().try_into().unwrap(),
             artist: artist.into(),
             title: title.into(),
+            album: None,
             duration: None,
             thumbnail: None,
         }

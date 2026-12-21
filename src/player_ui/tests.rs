@@ -1075,6 +1075,7 @@ fn failed_youtube_open_reports_the_stream_error() -> anyhow::Result<()> {
                 .map_err(anyhow::Error::msg)?,
             title: "Cowboys and Angels".into(),
             artist: "George Michael".into(),
+            album: None,
             thumbnail: None,
             duration: Some(Duration::from_secs(437)),
         }
@@ -1406,6 +1407,7 @@ fn presence_snapshot_uses_youtube_metadata_and_direct_artwork() {
         id: "V_Ydoe4Q-Gg".to_owned().try_into().expect("video id"),
         title: "Video title".into(),
         artist: "Uploader".into(),
+        album: None,
         thumbnail: Some("https://i.ytimg.com/vi/V_Ydoe4Q-Gg/hqdefault.jpg".into()),
         duration: Some(Duration::from_secs(200)),
     };

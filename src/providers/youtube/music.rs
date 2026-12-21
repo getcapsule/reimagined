@@ -1,7 +1,8 @@
-use super::{Entry, Error, Track, VideoId, Youtube, execute};
+use super::{Entry, Error, Track, VideoId, Youtube, execute, http_client};
 use crate::imports::model::Metadata;
 use serde::Deserialize;
-use std::{sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 #[derive(Debug)]
 pub(super) struct CatalogSong(Track);
@@ -69,6 +70,221 @@ pub(super) async fn search(
     .await?;
     catalog(&output)
 }
+const SONGS_PARAMS: &str = "EgWKAQIIAWoKEAoQAxAEEAkQBQ==";
+
+pub(super) async fn search_tracks(
+    provider: &Youtube,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Track>, Error> {
+    match search_direct(provider, query, limit).await {
+        Ok(tracks) => Ok(tracks),
+        Err(error) => {
+            if matches!(&error, Error::Http(http) if http.is_connect() || http.is_timeout()) {
+                return Err(error);
+            }
+            let songs = search(provider, query, limit).await?;
+            metadata(songs).await
+        }
+    }
+}
+
+async fn search_direct(provider: &Youtube, query: &str, limit: usize) -> Result<Vec<Track>, Error> {
+    let config = provider.client_config().await?;
+    let mut client = json!({
+        "clientName": "WEB_REMIX",
+        "clientVersion": config.version,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(visitor) = &config.visitor {
+        client["visitorData"] = json!(visitor);
+    }
+    let body = json!({
+        "context": {"client": client},
+        "query": query.trim(),
+        "params": SONGS_PARAMS
+    });
+    let mut request = http_client()
+        .post("https://music.youtube.com/youtubei/v1/search?alt=json")
+        .header("Origin", "https://music.youtube.com")
+        .header("Content-Type", "application/json")
+        .json(&body);
+    if let Some(visitor) = &config.visitor {
+        request = request.header("X-Goog-Visitor-Id", visitor);
+    }
+    let response = request.send().await?.error_for_status()?;
+    parse_search(&response.text().await?, limit)
+}
+
+fn parse_search(output: &str, limit: usize) -> Result<Vec<Track>, Error> {
+    let data: Value = serde_json::from_str(output)?;
+    let sections = data
+        .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Unavailable("YouTube Music search returned no sections.".into()))?;
+    let shelf = sections
+        .iter()
+        .filter_map(|section| section.get("musicShelfRenderer"))
+        .find(|shelf| {
+            runs_text(shelf.pointer("/title/runs"))
+                .is_some_and(|title| title.trim().eq_ignore_ascii_case("Songs"))
+        })
+        .or_else(|| {
+            sections
+                .iter()
+                .filter_map(|section| section.get("musicShelfRenderer"))
+                .find(|shelf| shelf.get("contents").and_then(Value::as_array).is_some())
+        })
+        .ok_or_else(|| Error::Unavailable("YouTube Music search returned no song shelf.".into()))?;
+    let items = shelf
+        .get("contents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Error::Unavailable("YouTube Music search returned no songs.".into()))?;
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+    for item in items {
+        if tracks.len() >= limit.clamp(1, 24) {
+            break;
+        }
+        let Some(track) = parse_search_item(item) else {
+            continue;
+        };
+        if seen.insert(track.id.clone()) {
+            tracks.push(track);
+        }
+    }
+    Ok(tracks)
+}
+
+fn parse_search_item(item: &Value) -> Option<Track> {
+    let renderer = item.get("musicResponsiveListItemRenderer")?;
+    let id = renderer
+        .pointer("/playlistItemData/videoId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            renderer.pointer(
+                "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId",
+            )?.as_str()
+        })?
+        .to_owned()
+        .try_into()
+        .ok()?;
+    let columns = renderer.get("flexColumns")?.as_array()?;
+    let title =
+        runs_text(Some(columns.first()?.pointer(
+            "/musicResponsiveListItemFlexColumnRenderer/text/runs",
+        )?))?
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let mut artist = String::new();
+    let mut album = None;
+    let mut duration = None;
+    let mut plain = Vec::new();
+    if let Some(runs) = columns
+        .get(1)
+        .and_then(|column| column.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs"))
+        .and_then(Value::as_array)
+    {
+        for run in runs {
+            let text = run
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if text.is_empty() || text == "\u{2022}" {
+                continue;
+            }
+            let page_type = run
+                .pointer(
+                    "/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+                )
+                .and_then(Value::as_str);
+            match page_type {
+                Some("MUSIC_PAGE_TYPE_ARTIST") => {
+                    if artist.is_empty() {
+                        artist = text.to_owned();
+                    }
+                }
+                Some("MUSIC_PAGE_TYPE_ALBUM") => album = Some(text.to_owned()),
+                _ => {
+                    if let Some(seconds) = parse_clock(text) {
+                        duration.get_or_insert(Duration::from_secs(seconds));
+                    } else {
+                        plain.push(text);
+                    }
+                }
+            }
+        }
+    }
+    if artist.is_empty() {
+        artist = plain.first().copied().unwrap_or_default().to_owned();
+    }
+    if album.is_none() {
+        album = plain.get(1).map(|value| (*value).to_owned());
+    }
+    if artist.is_empty() {
+        return None;
+    }
+    let thumbnail = renderer
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)
+        .and_then(|thumbs| {
+            thumbs
+                .iter()
+                .max_by_key(|thumb| thumb["width"].as_u64().unwrap_or_default())
+        })
+        .and_then(|thumb| thumb["url"].as_str())
+        .filter(|url| url.starts_with("https://"))
+        .map(|url| enlarge_thumbnail(url, 544));
+    Some(Track {
+        id,
+        title,
+        artist,
+        album,
+        thumbnail,
+        duration,
+    })
+}
+
+fn runs_text(value: Option<&Value>) -> Option<String> {
+    let mut text = String::new();
+    for run in value?.as_array()? {
+        text.push_str(run.get("text")?.as_str()?);
+    }
+    Some(text)
+}
+
+fn parse_clock(text: &str) -> Option<u64> {
+    let mut parts = 0usize;
+    let seconds = text.split(':').try_fold(0_u64, |total, part| {
+        parts += 1;
+        total.checked_mul(60)?.checked_add(part.parse().ok()?)
+    })?;
+    (parts >= 2 && seconds > 0 && seconds < 86_400).then_some(seconds)
+}
+
+fn enlarge_thumbnail(url: &str, side: u32) -> String {
+    let Some(index) = url.find("=w") else {
+        return url.to_owned();
+    };
+    let rest = &url[index + 2..];
+    let Some(height) = rest.find("-h") else {
+        return url.to_owned();
+    };
+    let after = &rest[height + 2..];
+    let digits = after
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(after.len());
+    if digits == 0 {
+        return url.to_owned();
+    }
+    format!("{}=w{side}-h{side}{}", &url[..index], &after[digits..])
+}
+
 fn enrich(mut song: CatalogSong, info: PublicMetadata) -> Result<Track, Error> {
     let artist = info
         .author_name
@@ -114,9 +330,7 @@ async fn song_metadata(client: &reqwest::Client, song: CatalogSong) -> Result<Tr
     enrich(song, serde_json::from_slice(&bytes)?)
 }
 pub(super) async fn metadata(songs: Vec<CatalogSong>) -> Result<Vec<Track>, Error> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+    let client = http_client().clone();
     let slots = Arc::new(tokio::sync::Semaphore::new(6));
     let mut jobs = tokio::task::JoinSet::new();
     for (index, song) in songs.into_iter().enumerate() {
@@ -235,6 +449,51 @@ mod tests {
             serde_json::from_str(&result("YoutubeMusicSearchURL", "songs")).unwrap();
         wrong_host["webpage_url"] = "https://www.youtube.com/search?q=radiohead#songs".into();
         assert!(catalog(&wrong_host.to_string()).is_err());
+    }
+    #[test]
+    fn direct_search_parses_song_metadata_and_enlarges_artwork() {
+        let item = |id: &str, title: &str, artist: &str, album: &str, duration: &str| {
+            serde_json::json!({
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": id},
+                    "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": title}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                            {"text": artist, "navigationEndpoint": {"browseEndpoint": {"browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}},
+                            {"text": " \u{2022} "},
+                            {"text": album, "navigationEndpoint": {"browseEndpoint": {"browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}},
+                            {"text": " \u{2022} "},
+                            {"text": duration}
+                        ]}}}
+                    ],
+                    "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                        {"url": "https://yt3.googleusercontent.com/cover=w120-h120-l90-rj", "width": 120, "height": 120}
+                    ]}}}
+                }
+            })
+        };
+        let response = serde_json::json!({
+            "contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{
+                "musicShelfRenderer": {"title": {"runs": [{"text": "Songs"}]}, "contents": [
+                    item("eYYfuqDTvC0", "I Might Be Wrong (Live)", "Radiohead", "I Might Be Wrong", "4:53"),
+                    item("ZVgHPSyEIqk", "Let Down", "Radiohead", "OK Computer", "5:00"),
+                    item("eYYfuqDTvC0", "Duplicate", "Radiohead", "I Might Be Wrong", "4:53")
+                ]}
+            }]}}}}]}}
+        })
+        .to_string();
+        let tracks = parse_search(&response, 10).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "I Might Be Wrong (Live)");
+        assert_eq!(tracks[0].artist, "Radiohead");
+        assert_eq!(tracks[0].album.as_deref(), Some("I Might Be Wrong"));
+        assert_eq!(tracks[0].duration, Some(Duration::from_secs(293)));
+        assert_eq!(
+            tracks[0].thumbnail.as_deref(),
+            Some("https://yt3.googleusercontent.com/cover=w544-h544-l90-rj")
+        );
+        assert_eq!(parse_search(&response, 1).unwrap().len(), 1);
+        assert_eq!(parse_clock("1:02:03"), Some(3723));
     }
     #[test]
     fn user_queries_cannot_change_the_music_section() {

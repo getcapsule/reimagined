@@ -421,7 +421,7 @@ impl App {
             shuffle_order: None,
             repeat: false,
             autoplay: autoplay::Autoplay::load(),
-            discover: Default::default(),
+            discover: discover::Pane::load(),
             #[cfg(windows)]
             maximized: false,
             window_size: WINDOW_SIZE,

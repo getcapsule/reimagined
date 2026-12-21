@@ -1247,7 +1247,12 @@ fn control_button<'a>(
             background,
             text_color: tint,
             border: Border {
-                radius: (size / 2.).into(),
+                radius: if primary {
+                    size / 2.
+                } else {
+                    8.0_f32.min(size / 2.)
+                }
+                .into(),
                 width: if primary && enabled { 1. } else { 0. },
                 color: Color::from_rgba(
                     1.,
@@ -1506,6 +1511,7 @@ mod tests {
                     .map_err(anyhow::Error::msg)?,
                 title: "Artist - Real Song".into(),
                 artist: "Artist - Topic".into(),
+                album: None,
                 thumbnail: None,
                 duration: None,
             }

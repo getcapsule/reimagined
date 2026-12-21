@@ -6,7 +6,7 @@ use iced::{
     },
 };
 
-const ROUND: f32 = 18.;
+const ROUND: f32 = 10.;
 const FOCUS: Color = Color::from_rgba(0.52, 0.73, 1., 0.85);
 
 fn border(alpha: f32) -> Border {

@@ -224,6 +224,7 @@ async fn current_player_opens_lyrics_for_current_track_and_clears_on_stop() {
             id: "dQw4w9WgXcQ".to_owned().try_into().unwrap(),
             title: "Song".into(),
             artist: "Artist".into(),
+            album: None,
             thumbnail: None,
             duration: Some(Duration::from_secs(10)),
         }

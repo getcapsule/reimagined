@@ -1,4 +1,4 @@
-use super::{Error, Track, VideoId, Youtube, music};
+use super::{Error, Track, VideoId, Youtube, http_client, music};
 use crate::imports::model::Metadata;
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
@@ -39,8 +39,16 @@ impl Youtube {
                     .id
             }
         };
+        let config = self.client_config().await?;
         let client = client()?;
-        RadioCursor::start(seed, &client).await?.fetch(client).await
+        RadioCursor {
+            seed,
+            version: config.version,
+            visitor: config.visitor,
+            token: String::new(),
+        }
+        .fetch(client)
+        .await
     }
 }
 
@@ -136,10 +144,7 @@ impl RadioCursor {
 }
 
 fn client() -> Result<reqwest::Client, Error> {
-    Ok(reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(12))
-        .build()?)
+    Ok(http_client().clone())
 }
 
 async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
@@ -305,6 +310,7 @@ fn song(row: &Value) -> Option<Track> {
         id,
         title,
         artist,
+        album: None,
         thumbnail,
         duration,
     })

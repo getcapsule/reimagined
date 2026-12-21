@@ -293,6 +293,7 @@ mod tests {
                 .map_err(anyhow::Error::msg)?,
             title: "Song".into(),
             artist: "Artist".into(),
+            album: None,
             thumbnail: None,
             duration: Some(std::time::Duration::from_secs(13)),
         });

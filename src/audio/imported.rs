@@ -82,6 +82,7 @@ mod tests {
             id: "V_Ydoe4Q-Gg".to_owned().try_into().unwrap(),
             title: "Song".into(),
             artist: "Artist".into(),
+            album: None,
             thumbnail: None,
             duration: Some(std::time::Duration::from_secs(200)),
         };

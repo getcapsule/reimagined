@@ -34,7 +34,7 @@ pub(super) fn selected_button(
             0.78 + 0.22 * accent.b,
         ),
         border: Border {
-            radius: 24.into(),
+            radius: 10.into(),
             width: 1.,
             color: Color { a: 0.28, ..accent },
         },

@@ -105,6 +105,7 @@ fn live_cowboys_and_angels_streams() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(std::io::Error::other)?,
             title: "Cowboys and Angels".into(),
             artist: "George Michael".into(),
+            album: None,
             thumbnail: None,
             duration: Some(Duration::from_secs(437)),
         }

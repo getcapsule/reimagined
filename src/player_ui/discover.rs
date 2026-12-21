@@ -6,9 +6,11 @@ use iced::{
         Space, column, container, image, operation, row, scrollable, space::horizontal, text,
     },
 };
+use serde::{Deserialize, Serialize};
 use std::{
+    path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FEATURED: usize = 6;
@@ -16,7 +18,16 @@ const FEATURED_CARD_INSET: f32 = 6.;
 const PAGE_SIZE: usize = 9;
 const FEATURED_SCROLL: &str = "discover-featured-songs";
 const SONG_SCROLL: &str = "discover-songs";
+const CACHE_FILE: &str = "discover-cache.json";
+const CACHE_MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const CACHE_MAX_TRACKS: usize = 60;
 const MUTED: Color = material::SECONDARY;
+
+#[derive(Serialize, Deserialize)]
+struct CachedDiscover {
+    saved_at: u64,
+    tracks: Vec<Track>,
+}
 
 #[derive(Debug, Clone, Default)]
 enum Cover {
@@ -61,9 +72,62 @@ pub(super) struct Pane {
     song_motion: Option<super::motion::Spring>,
     artwork_error: bool,
     backdrop: Option<background::Tint>,
+    refreshing: bool,
+    error: Option<String>,
 }
 fn scroll(id: &'static str, x: f32) -> Task<Message> {
     operation::scroll_to(id, scrollable::AbsoluteOffset { x, y: 0. })
+}
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn cache_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(CACHE_FILE)
+}
+fn read_cache(dir: &Path) -> Option<Vec<Track>> {
+    let contents = std::fs::read_to_string(cache_path(dir)).ok()?;
+    let cached: CachedDiscover = serde_json::from_str(&contents).ok()?;
+    if unix_now().saturating_sub(cached.saved_at) > CACHE_MAX_AGE
+        || cached.tracks.is_empty()
+        || cached.tracks.len() > CACHE_MAX_TRACKS
+    {
+        return None;
+    }
+    let tracks: Vec<_> = cached
+        .tracks
+        .into_iter()
+        .filter(|track| !track.title.trim().is_empty() && !track.artist.trim().is_empty())
+        .collect();
+    (!tracks.is_empty()).then_some(tracks)
+}
+fn write_cache(dir: &Path, tracks: &[Track]) {
+    let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) else {
+        return;
+    };
+    let cached = CachedDiscover {
+        saved_at: unix_now(),
+        tracks: tracks.to_vec(),
+    };
+    if serde_json::to_writer(&mut file, &cached).is_err() {
+        return;
+    }
+    use std::io::Write;
+    if file.write_all(b"\n").is_err() {
+        return;
+    }
+    let _ = file.persist(cache_path(dir));
+}
+fn persist_cache(tracks: Vec<Track>) {
+    if cfg!(test) {
+        return;
+    }
+    let Ok(dir) = capsule::library::data_dir() else {
+        return;
+    };
+    std::thread::spawn(move || write_cache(&dir, &tracks));
 }
 fn card_width(width: f32) -> f32 {
     ((width - 24.) / 3.).clamp(174., 246.)
@@ -113,6 +177,26 @@ fn art(pick: &Pick, width: f32, height: f32) -> Element<'_, Message> {
         .into()
 }
 impl Pane {
+    pub(super) fn load() -> Self {
+        let mut pane = Self::default();
+        if cfg!(test) {
+            return pane;
+        }
+        if let Ok(dir) = capsule::library::data_dir()
+            && let Some(tracks) = read_cache(&dir)
+        {
+            pane.state = State::Ready(Arc::from(
+                tracks
+                    .into_iter()
+                    .map(|track| Pick {
+                        track,
+                        cover: Cover::Loading,
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        pane
+    }
     fn picks(&self) -> &[Pick] {
         if let State::Ready(picks) = &self.state {
             picks
@@ -124,40 +208,49 @@ impl Pane {
         self.backdrop.as_ref()
     }
     pub(super) fn refresh(&mut self, provider: Arc<Youtube>) -> Task<Message> {
+        if self.refreshing {
+            return Task::none();
+        }
         self.revision += 1;
         let revision = self.revision;
-        self.state = State::Loading;
-        self.backdrop = None;
-        self.featured_offset = 0.;
-        self.song_offset = 0.;
-        self.song_page = 0;
-        self.scroll_revision += 1;
-        self.featured_motion = None;
-        self.song_motion = None;
+        self.refreshing = true;
+        self.error = None;
         self.artwork_error = false;
-        Task::batch([
-            scroll(FEATURED_SCROLL, 0.),
-            scroll(SONG_SCROLL, 0.),
-            Task::perform(
-                async move {
-                    youtube::discover(provider)
-                        .await
-                        .map(|tracks| {
-                            Arc::from(
-                                tracks
-                                    .into_iter()
-                                    .map(|track| Pick {
-                                        track,
-                                        cover: Cover::Loading,
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                        .map_err(|e| e.to_string())
-                },
-                move |result| Message::DiscoverLoaded(revision, result),
-            ),
-        ])
+        let initial = !matches!(self.state, State::Ready(_));
+        if initial {
+            self.state = State::Loading;
+            self.backdrop = None;
+            self.featured_offset = 0.;
+            self.song_offset = 0.;
+            self.song_page = 0;
+            self.scroll_revision += 1;
+            self.featured_motion = None;
+            self.song_motion = None;
+        }
+        let fetch = Task::perform(
+            async move {
+                youtube::discover(provider)
+                    .await
+                    .map(|tracks| {
+                        Arc::from(
+                            tracks
+                                .into_iter()
+                                .map(|track| Pick {
+                                    track,
+                                    cover: Cover::Loading,
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::DiscoverLoaded(revision, result),
+        );
+        if initial {
+            Task::batch([scroll(FEATURED_SCROLL, 0.), scroll(SONG_SCROLL, 0.), fetch])
+        } else {
+            fetch
+        }
     }
     pub(super) fn loaded(
         &mut self,
@@ -170,15 +263,48 @@ impl Pane {
         let picks = match result {
             Ok(picks) => picks,
             Err(error) => {
-                self.state = State::Failed(error);
+                self.refreshing = false;
+                if matches!(self.state, State::Ready(_)) {
+                    self.error = Some(error);
+                } else {
+                    self.state = State::Failed(error);
+                }
                 return Task::none();
             }
         };
+        self.refreshing = false;
+        self.error = None;
+        let previous_covers: std::collections::HashMap<VideoId, Cover> =
+            if let State::Ready(previous) = &self.state {
+                previous
+                    .iter()
+                    .filter_map(|pick| match &pick.cover {
+                        Cover::Ready(_) => Some((pick.track.id.clone(), pick.cover.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            };
+        let mut picks = picks.to_vec();
+        if !previous_covers.is_empty() {
+            for pick in &mut picks {
+                if matches!(pick.cover, Cover::Loading)
+                    && let Some(cover) = previous_covers.get(&pick.track.id)
+                {
+                    pick.cover = cover.clone();
+                }
+            }
+        }
+        let picks: Arc<[Pick]> = Arc::from(picks);
+        let tracks: Vec<Track> = picks.iter().map(|pick| pick.track.clone()).collect();
+        persist_cache(tracks);
         let slots = Arc::new(tokio::sync::Semaphore::new(4));
-        let client = Arc::new(artwork::CoverClient::default());
+        let client = Arc::new(artwork::CoverClient);
         let tasks = picks
             .iter()
             .enumerate()
+            .filter(|(_, pick)| matches!(pick.cover, Cover::Loading))
             .map(|(index, pick)| {
                 let client = Arc::clone(&client);
                 let side = if index < FEATURED { 512 } else { 128 };
@@ -207,9 +333,22 @@ impl Pane {
                 )
             })
             .collect::<Vec<_>>();
+        self.featured_offset = 0.;
+        self.song_offset = 0.;
+        self.song_page = 0;
+        self.scroll_revision += 1;
+        self.featured_motion = None;
+        self.song_motion = None;
+        self.backdrop = picks.first().and_then(|pick| match &pick.cover {
+            Cover::Ready(cover) => background::tint(cover),
+            _ => None,
+        });
         self.state = State::Ready(picks);
-        self.backdrop = None;
-        Task::batch(tasks)
+        Task::batch([
+            scroll(FEATURED_SCROLL, 0.),
+            scroll(SONG_SCROLL, 0.),
+            Task::batch(tasks),
+        ])
     }
     pub(super) fn cover(
         &mut self,
@@ -400,13 +539,20 @@ impl Pane {
                     .font(material::HEADING)
                     .line_height(1.12),
                 horizontal(),
-                material::button("Refresh picks")
-                    .style(dock::soft_button)
-                    .on_press(Message::RefreshDiscover),
+                material::button(if self.refreshing {
+                    "Refreshing..."
+                } else {
+                    "Refresh picks"
+                })
+                .style(dock::soft_button)
+                .on_press_maybe((!self.refreshing).then_some(Message::RefreshDiscover)),
             ]
             .align_y(Alignment::Center)
         ]
         .spacing(12);
+        if let Some(error) = &self.error {
+            page = page.push(text(error).size(12).color(MUTED));
+        }
         match &self.state {
             State::Failed(error) => {
                 return page
@@ -680,6 +826,7 @@ mod tests {
                     id: format!("{i:011}").try_into().unwrap(),
                     title: format!("Song {i}"),
                     artist: format!("Artist {i}"),
+                    album: None,
                     thumbnail: None,
                     duration: Some(Duration::from_secs(180)),
                 },
@@ -778,9 +925,30 @@ mod tests {
         pane.cover(3, &second, Ok(Some(cover())));
         assert_eq!(pane.tint().map(|tint| &tint.canvas), Some(&backdrop));
         let _ = pane.refresh(Arc::new(Youtube::default()));
-        assert!(pane.tint().is_none());
+        assert!(pane.refreshing);
+        assert_eq!(pane.tint().map(|tint| &tint.canvas), Some(&backdrop));
         pane.cover(3, &first, Ok(Some(cover())));
-        assert!(pane.tint().is_none());
+        assert_eq!(pane.tint().map(|tint| &tint.canvas), Some(&backdrop));
+    }
+    #[test]
+    fn discover_cache_round_trips_tracks() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tracks = vec![Track {
+            id: "V_Ydoe4Q-Gg".to_owned().try_into().unwrap(),
+            title: "Cached Song".into(),
+            artist: "Cached Artist".into(),
+            album: Some("Cached Album".into()),
+            thumbnail: Some("https://example.test/cover.jpg".into()),
+            duration: Some(Duration::from_secs(123)),
+        }];
+        write_cache(dir.path(), &tracks);
+        let loaded = read_cache(dir.path()).expect("cached tracks");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "Cached Song");
+        assert_eq!(loaded[0].album.as_deref(), Some("Cached Album"));
+        std::fs::write(cache_path(dir.path()), "{ broken")?;
+        assert!(read_cache(dir.path()).is_none());
+        Ok(())
     }
     #[test]
     fn playing_cover_tint_follows_navigation_and_ignores_stale_artwork() -> anyhow::Result<()> {

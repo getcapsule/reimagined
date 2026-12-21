@@ -1,11 +1,15 @@
-use super::{App, Message, QueueItem, context, dock, library::background, material};
+use super::{App, Message, QueueItem, artwork, context, dock, library::background, material};
 use capsule::library::{Library, playlists::SavedTrack};
 use iced::{
     Element, Fill, Subscription, Task,
     keyboard::{self, Key, key::Named},
     widget::{column, operation, row, scrollable, text, text_input},
 };
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 type Hits = Arc<[(SavedTrack, String)]>;
 pub(super) const INPUT: &str = "global-search-input";
@@ -20,9 +24,17 @@ pub(super) enum Msg {
     Scope(Scope),
     Move(bool),
     Submit,
-    Play { revision: u64, index: usize },
+    Play {
+        revision: u64,
+        index: usize,
+    },
     Command(Command),
     Results(u64, Result<Hits, String>),
+    Cover(
+        u64,
+        String,
+        Result<Option<iced::widget::image::Handle>, String>,
+    ),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +86,7 @@ pub(super) struct Pane {
     query: String,
     scope: Scope,
     hits: Hits,
+    covers: HashMap<String, Option<iced::widget::image::Handle>>,
     selected: usize,
     revision: u64,
     lookup_state: Lookup,
@@ -117,7 +130,107 @@ pub(super) fn keys(search_active: bool) -> Subscription<Message> {
     Subscription::batch([global, navigation])
 }
 
+fn hit_key(track: &SavedTrack) -> Option<String> {
+    match track {
+        SavedTrack::YouTube(track) => Some(format!("y:{}", track.id.as_str())),
+        SavedTrack::File(track) => Some(format!("f:{}", track.path.to_string_lossy())),
+        SavedTrack::Imported(track) => Some(format!(
+            "i:{}:{}",
+            track.origin.platform.as_str(),
+            track.origin.external_id
+        )),
+        SavedTrack::StereoCheck => None,
+    }
+}
+
+fn hit_artist(track: &SavedTrack) -> &str {
+    match track {
+        SavedTrack::File(track) => track.artist.as_str(),
+        SavedTrack::YouTube(track) => track.artist.as_str(),
+        SavedTrack::Imported(track) => track.metadata.artists.first().map_or("", String::as_str),
+        SavedTrack::StereoCheck => "",
+    }
+}
+
+fn hit_duration(track: &SavedTrack) -> Option<Duration> {
+    match track {
+        SavedTrack::YouTube(track) => track.duration,
+        SavedTrack::Imported(track) => track.metadata.duration_ms.map(Duration::from_millis),
+        SavedTrack::File(_) | SavedTrack::StereoCheck => None,
+    }
+}
+
+fn format_clock(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+fn unavailable_art(side: f32) -> Element<'static, Message> {
+    iced::widget::container(dock::icon!("library"))
+        .center(side)
+        .style(|_| iced::widget::container::Style {
+            background: Some(material::glaze(0.10, 0.04)),
+            border: iced::Border {
+                radius: 8.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
 impl Pane {
+    fn load_covers(&mut self) -> Task<Message> {
+        let revision = self.revision;
+        let client = Arc::new(artwork::CoverClient);
+        let slots = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut keys = HashSet::new();
+        let mut tasks = Vec::new();
+        for (track, _) in self.hits.iter() {
+            let Some(key) = hit_key(track) else {
+                continue;
+            };
+            if !keys.insert(key.clone()) {
+                continue;
+            }
+            let track = track.clone();
+            let client = Arc::clone(&client);
+            let slots = Arc::clone(&slots);
+            tasks.push(Task::perform(
+                async move {
+                    let _permit = slots.acquire_owned().await.ok();
+                    let result = tokio::task::spawn_blocking(move || match track {
+                        SavedTrack::YouTube(track) => artwork::youtube_cover(&client, &track, 96),
+                        SavedTrack::File(track) => Ok(artwork::image_file(&track.path, 96)),
+                        SavedTrack::Imported(track) => {
+                            if let Some(url) = track.metadata.artwork_url.as_deref() {
+                                artwork::remote_cover(&client, url, 96)
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        SavedTrack::StereoCheck => Ok(None),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
+                    (key, result)
+                },
+                move |(key, result)| Message::Search(Msg::Cover(revision, key, result)),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
     fn lookup(
         &mut self,
         db: Option<&Library>,
@@ -142,7 +255,8 @@ impl Pane {
                                 tracks
                                     .into_iter()
                                     .map(|t| {
-                                        (SavedTrack::YouTube(t), String::from("YouTube Music"))
+                                        let album = t.album.clone().unwrap_or_default();
+                                        (SavedTrack::YouTube(t), album)
                                     })
                                     .collect::<Vec<_>>(),
                             )
@@ -228,7 +342,7 @@ impl Pane {
         let sources = container(sources).padding(3).style(|_| container::Style {
             background: Some(material::glaze(0.055, 0.02)),
             border: Border {
-                radius: 22.into(),
+                radius: 10.into(),
                 width: 1.,
                 color: Color::from_rgba(1., 1., 1., 0.10),
             },
@@ -253,35 +367,83 @@ impl Pane {
                     .color(Color::from_rgb8(176, 176, 183)),
             );
             for (i, (track, album)) in self.hits.iter().enumerate() {
-                let artist = match track {
-                    SavedTrack::File(t) => t.artist.as_str(),
-                    SavedTrack::YouTube(t) => t.artist.as_str(),
-                    SavedTrack::StereoCheck => "",
-                    SavedTrack::Imported(t) => {
-                        t.metadata.artists.first().map_or("", String::as_str)
+                let key = hit_key(track);
+                let art: Element<'_, Message> =
+                    match key.as_deref().and_then(|key| self.covers.get(key)) {
+                        Some(Some(handle)) => iced::widget::image(handle.clone())
+                            .width(42)
+                            .height(42)
+                            .content_fit(iced::ContentFit::Cover)
+                            .border_radius(8)
+                            .into(),
+                        Some(None) => unavailable_art(42.),
+                        None if key.is_some() => super::skeleton::block(42., 42.),
+                        None => unavailable_art(42.),
+                    };
+                let artist = hit_artist(track);
+                let album = album.trim();
+                let source = if album.is_empty() {
+                    match track {
+                        SavedTrack::File(_) => "Local library",
+                        SavedTrack::YouTube(_) => "YouTube Music",
+                        SavedTrack::Imported(_) => "Imported",
+                        SavedTrack::StereoCheck => "",
                     }
+                } else {
+                    album
                 };
-                let label = match (artist, album.as_str()) {
-                    ("", album) => text(album),
-                    (artist, "") => text(artist),
-                    _ => text(format!("{artist} \u{b7} {album}")),
+                let label = if artist.is_empty() {
+                    source.to_owned()
+                } else {
+                    format!("{artist} \u{b7} {source}")
                 };
-                let item =
-                    super::material::button(column![text(track.title()).size(14), label.size(12)])
-                        .width(Fill)
-                        .padding([5, 8])
-                        .style(if self.selected == i {
-                            dock::soft_button
-                        } else {
-                            super::material::text_button
-                        })
-                        .on_press(Message::Search(Msg::Play {
-                            revision: self.revision,
-                            index: i,
-                        }));
-                let item = row![item, dock::save_button(move || track.clone())]
-                    .spacing(4)
-                    .align_y(iced::Alignment::Center);
+                let mut content = row![
+                    art,
+                    iced::widget::container(
+                        column![
+                            text(track.title())
+                                .size(14)
+                                .font(material::HEADING)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                            text(label)
+                                .size(12)
+                                .color(material::SECONDARY)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        ]
+                        .spacing(2)
+                    )
+                    .width(Fill)
+                    .clip(true),
+                ]
+                .spacing(9)
+                .align_y(iced::Alignment::Center);
+                if let Some(duration) = hit_duration(track) {
+                    content = content.push(
+                        text(format_clock(duration))
+                            .size(11)
+                            .font(material::CLOCK)
+                            .color(material::SECONDARY),
+                    );
+                }
+                let item = super::material::button(content)
+                    .width(Fill)
+                    .padding([6, 7])
+                    .style(if self.selected == i {
+                        dock::soft_button
+                    } else {
+                        super::material::text_button
+                    })
+                    .on_press(Message::Search(Msg::Play {
+                        revision: self.revision,
+                        index: i,
+                    }));
+                let item = row![
+                    item,
+                    dock::queue_button(move || track.clone()),
+                    dock::save_button(move || track.clone())
+                ]
+                .spacing(4)
+                .align_y(iced::Alignment::Center);
                 rows = rows.push(context::row(item, move |point| {
                     Message::TrackMenu(track.clone(), point)
                 }));
@@ -341,6 +503,7 @@ impl App {
                 if !active {
                     self.search.query.clear();
                     self.search.hits = Arc::default();
+                    self.search.covers.clear();
                     self.search.selected = 0;
                     if self.search.lookup_state == Lookup::SubmitOnCompletion {
                         self.search.lookup_state = Lookup::Searching;
@@ -370,12 +533,27 @@ impl App {
                     }
                     return task;
                 }
-                match result {
-                    Ok(hits) => self.search.hits = hits,
-                    Err(e) => self.search.error = Some(e),
-                }
+                let covers = match result {
+                    Ok(hits) => {
+                        self.search.hits = hits;
+                        self.search.covers.clear();
+                        self.search.load_covers()
+                    }
+                    Err(e) => {
+                        self.search.hits = Arc::default();
+                        self.search.covers.clear();
+                        self.search.error = Some(e);
+                        Task::none()
+                    }
+                };
                 if submit {
-                    return self.search_action(Msg::Submit);
+                    return Task::batch([covers, self.search_action(Msg::Submit)]);
+                }
+                return covers;
+            }
+            Msg::Cover(revision, key, result) => {
+                if revision == self.search.revision {
+                    self.search.covers.insert(key, result.ok().flatten());
                 }
             }
             _ if !active => {}
@@ -408,6 +586,7 @@ impl App {
                 self.search.selected = 0;
                 self.search.error = None;
                 self.search.hits = Arc::default();
+                self.search.covers.clear();
                 self.search.lookup_state = match self.search.lookup_state {
                     Lookup::Searching | Lookup::SubmitOnCompletion => Lookup::Searching,
                     _ => Lookup::Debouncing,

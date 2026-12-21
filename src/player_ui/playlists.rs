@@ -388,7 +388,7 @@ impl Pane {
                             })
                             .collect();
                         self.covers.retain(|key, _| jobs.contains_key(key));
-                        let client = Arc::new(super::artwork::CoverClient::default());
+                        let client = Arc::new(super::artwork::CoverClient);
                         let slots = Arc::new(tokio::sync::Semaphore::new(4));
                         let cancel = capsule::imports::Cancellation::default();
                         let tasks = jobs

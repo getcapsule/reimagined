@@ -152,7 +152,7 @@ impl Artwork {
                         let art = metadata
                             .artwork_url
                             .as_deref()
-                            .map(|url| remote_cover(&CoverClient::default(), url, 512))
+                            .map(|url| remote_cover(&CoverClient, url, 512))
                             .transpose()?
                             .flatten();
                         return Ok(Details {
@@ -219,7 +219,7 @@ async fn youtube_details(
     };
 
     let (track, mut art) = tokio::task::spawn_blocking(move || {
-        let art = youtube_sleeve(&CoverClient::default(), &track, native_url.as_deref(), 512);
+        let art = youtube_sleeve(&CoverClient, &track, native_url.as_deref(), 512);
         (track, art)
     })
     .await
@@ -234,9 +234,9 @@ async fn youtube_details(
     Ok(Details {
         title: Some(track.title),
         artist: Some(track.artist),
+        album: track.album,
         duration: track.duration,
         art: art?,
-        ..Details::default()
     })
 }
 
@@ -287,15 +287,37 @@ pub(super) fn remote_cover(
     Ok(remote_sleeve(client, url, side)?.map(|art| art.cover))
 }
 
-#[derive(Default)]
-pub(super) struct CoverClient(std::sync::OnceLock<Result<reqwest::blocking::Client, String>>);
+pub(super) struct CoverClient;
+static COVER_HTTP: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+    std::sync::OnceLock::new();
+static COVER_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<(String, u32, Sleeve)>>,
+> = std::sync::OnceLock::new();
+const COVER_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-fn remote_sleeve(client: &CoverClient, url: &str, side: u32) -> Result<Option<Sleeve>, String> {
-    let client = client
-        .0
+fn cover_bytes(side: u32) -> usize {
+    let side = usize::try_from(side).unwrap_or(usize::MAX / 4);
+    side.saturating_mul(side).saturating_mul(4)
+}
+
+fn remote_sleeve(_: &CoverClient, url: &str, side: u32) -> Result<Option<Sleeve>, String> {
+    let cache =
+        COVER_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(entries) = cache.lock()
+        && let Some((_, _, sleeve)) = entries
+            .iter()
+            .find(|(cached_url, cached_side, _)| cached_url == url && *cached_side == side)
+    {
+        return Ok(Some(sleeve.clone()));
+    }
+    let client = COVER_HTTP
         .get_or_init(|| {
             reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(4))
                 .timeout(std::time::Duration::from_secs(12))
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .tcp_keepalive(std::time::Duration::from_secs(60))
+                .pool_max_idle_per_host(8)
                 .build()
                 .map_err(|e| e.to_string())
         })
@@ -316,7 +338,22 @@ fn remote_sleeve(client: &CoverClient, url: &str, side: u32) -> Result<Option<Sl
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let album_url = capsule::covers::is_valid_for_discord(url).then_some(url);
-    Ok(decode_sleeve(&bytes, side, true, album_url))
+    let Some(sleeve) = decode_sleeve(&bytes, side, true, album_url) else {
+        return Ok(None);
+    };
+    if let Ok(mut entries) = cache.lock() {
+        entries.push_back((url.to_owned(), side, sleeve.clone()));
+        let mut total = entries
+            .iter()
+            .map(|(_, side, _)| cover_bytes(*side))
+            .sum::<usize>();
+        while total > COVER_CACHE_BYTES && entries.len() > 1 {
+            if let Some((_, side, _)) = entries.pop_front() {
+                total = total.saturating_sub(cover_bytes(side));
+            }
+        }
+    }
+    Ok(Some(sleeve))
 }
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
@@ -629,11 +666,12 @@ mod youtube_art_tests {
             id: "V_Ydoe4Q-Gg".to_owned().try_into().unwrap(),
             title: "Weird Fishes".into(),
             artist: "Radiohead".into(),
+            album: None,
             thumbnail: None,
             duration: None,
         };
         assert!(
-            youtube_cover(&CoverClient::default(), &track, 128)
+            youtube_cover(&CoverClient, &track, 128)
                 .expect("YouTube artwork request")
                 .is_some()
         );

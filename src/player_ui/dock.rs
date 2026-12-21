@@ -90,6 +90,20 @@ pub(super) fn save_button<'a>(
     )
 }
 
+pub(super) fn queue_button<'a>(
+    track: impl Fn() -> capsule::library::playlists::SavedTrack + 'a,
+) -> Element<'a, Message> {
+    control_face(
+        icon!("queue"),
+        "Add to queue",
+        true,
+        move |button| button.on_press_with(move || Message::Enqueue(track())),
+        false,
+        false,
+        None,
+    )
+}
+
 fn control_face<'a, M: Clone + 'a>(
     glyph: iced::widget::Svg<'a>,
     label: &'a str,
@@ -138,7 +152,7 @@ fn control_face<'a, M: Clone + 'a>(
                 Color::WHITE
             },
             border: Border {
-                radius: 22.into(),
+                radius: if primary { 17. } else { 8. }.into(),
                 width: if primary { 1.0 } else { 0.0 },
                 color: Color::from_rgba(1., 1., 1., 0.21 + 0.09 * hover),
             },
@@ -291,7 +305,7 @@ impl App {
                     if hover > 0. {
                         style.background = Some(material::glaze(0.14 * hover, 0.045 * hover));
                     }
-                    style.border = Border::default().rounded(17.);
+                    style.border = Border::default().rounded(10.);
                     style
                 });
             let button = visual::detent(button, key, press, enabled);
@@ -403,7 +417,7 @@ impl App {
             .style(move |theme: &iced::Theme| container::Style {
                 background: Some(material::selection(theme, 0.23 * indicator_opacity)),
                 border: Border {
-                    radius: 17_f32.into(),
+                    radius: 10_f32.into(),
                     width: 1.,
                     color: Color {
                         a: 0.28 * indicator_opacity,

@@ -81,7 +81,7 @@ impl<M> Widget<M, Theme, Renderer> for Block {
             Event::Window(iced::window::Event::RedrawRequested(_))
         ) && layout.bounds().intersection(viewport).is_some()
         {
-            shell.request_redraw_at(Instant::now() + Duration::from_millis(50));
+            shell.request_redraw_at(Instant::now() + Duration::from_millis(80));
         }
     }
     fn draw(
