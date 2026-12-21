@@ -189,6 +189,5 @@ fn live_discover_returns_individual_songs_with_thumbnail_sources()
     assert!(songs.len() <= 24);
     assert!(songs.iter().all(|t| !t.artist.trim().is_empty()));
     assert!(songs.iter().all(|t| t.thumbnail.is_some()));
-    println!("{} individual songs", songs.len());
     Ok(())
 }

@@ -569,7 +569,6 @@ mod tests {
                 }
             }
         }
-        println!("BRIGHT LYRIC PIXELS: {bright}");
         assert!(
             bright > 150,
             "synced lyric lines should paint visible pixels"

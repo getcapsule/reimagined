@@ -125,6 +125,26 @@ fn load_devices(discover: impl FnOnce() -> Vec<OutputDevice> + Send + 'static) -
     )
 }
 
+fn playback_keys() -> Subscription<Message> {
+    iced::event::listen_with(|event, status, _| {
+        if status != iced::event::Status::Ignored {
+            return None;
+        }
+        if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Space),
+            modifiers,
+            repeat: false,
+            ..
+        }) = event
+            && modifiers == iced::keyboard::Modifiers::empty()
+        {
+            Some(Message::Toggle)
+        } else {
+            None
+        }
+    })
+}
+
 enum Transport {
     Idle,
     Opening { playback: Playback, playing: bool },
@@ -1332,6 +1352,11 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let playback = if self.search.open || self.playlist_picker.is_some() {
+            Subscription::none()
+        } else {
+            playback_keys()
+        };
         let dismiss =
             if self.menu.is_some() || self.dock_popup.is_some() || self.playlist_picker.is_some() {
                 iced::event::listen_with(|event, _, id| match event {
@@ -1363,6 +1388,7 @@ impl App {
         let resize = Subscription::batch([
             resize,
             dismiss,
+            playback,
             if self.playlist_picker.is_none() {
                 search::keys(self.search.open && self.menu.is_none())
             } else {

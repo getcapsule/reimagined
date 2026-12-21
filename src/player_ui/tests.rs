@@ -2,6 +2,50 @@ use super::*;
 use std::{thread, time::Instant};
 
 #[test]
+fn space_toggles_playback_only_when_the_event_is_unhandled() {
+    use iced::{
+        advanced::subscription,
+        futures::{StreamExt, stream},
+        keyboard::{self, Key},
+    };
+    let space = |status, modifiers, repeat| subscription::Event::Interaction {
+        window: iced::window::Id::unique(),
+        status,
+        event: iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Space),
+            modified_key: Key::Named(keyboard::key::Named::Space),
+            modifiers,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+            location: keyboard::Location::Standard,
+            text: Some(" ".into()),
+            repeat,
+        }),
+    };
+    let ignored = iced::event::Status::Ignored;
+    let captured = iced::event::Status::Captured;
+    let recipe = subscription::into_recipes(playback_keys())
+        .pop()
+        .expect("space key subscription");
+    let mut events = recipe.stream(
+        stream::iter([
+            space(captured, keyboard::Modifiers::empty(), false),
+            space(ignored, keyboard::Modifiers::SHIFT, false),
+            space(ignored, keyboard::Modifiers::empty(), true),
+            space(ignored, keyboard::Modifiers::empty(), false),
+        ])
+        .boxed(),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime");
+    assert!(matches!(
+        runtime.block_on(events.next()),
+        Some(Message::Toggle)
+    ));
+    assert!(runtime.block_on(events.next()).is_none());
+}
+
+#[test]
 fn dock_popups_replace_each_other_instead_of_overlapping() -> anyhow::Result<()> {
     let mut app = App::new(
         Theme::Dark,

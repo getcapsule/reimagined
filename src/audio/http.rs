@@ -431,7 +431,6 @@ mod tests {
     #[ignore = "requires YouTube network"]
     fn live_music_quality_startup_and_cached_seek() -> Result<(), Box<dyn std::error::Error>> {
         use crate::audio::{AudioSource, Reader};
-        use std::time::Instant;
         struct CachedSource {
             id: VideoId,
             cache: Arc<StreamCache>,
@@ -452,25 +451,13 @@ mod tests {
                 .map_err(io::Error::other)?,
             cache: Arc::default(),
         };
-        let start = Instant::now();
-        let streams = source.cache.resolve(&source.id, None, Resolution::Reuse)?;
-        let resolution_ms = start.elapsed().as_millis();
-        let start = Instant::now();
+        let _streams = source.cache.resolve(&source.id, None, Resolution::Reuse)?;
         let reader = Reader::primed(&source, Duration::ZERO)?.ok_or("No music frames")?;
         assert!(matches!(reader.rate, 44100 | 48000));
-        let first_decode_ms = start.elapsed().as_millis();
         drop(reader);
-        let start = Instant::now();
         let reader =
             Reader::primed(&source, Duration::from_secs(17))?.ok_or("No frames after seek")?;
         assert!(!reader.samples().is_empty());
-        eprintln!(
-            "format={:?} resolution_ms={resolution_ms} first_decode_ms={first_decode_ms} cached_seek_ms={} rate={} channels={}",
-            streams.current.format_id,
-            start.elapsed().as_millis(),
-            reader.rate,
-            reader.channels
-        );
         Ok(())
     }
 }

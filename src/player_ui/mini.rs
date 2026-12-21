@@ -1636,7 +1636,6 @@ mod tests {
                 }
             }
         }
-        println!("BRIGHT RIGHT INFO PIXELS: {bright}");
         assert!(bright > 100, "title and artist should paint visible pixels");
         Ok(())
     }
